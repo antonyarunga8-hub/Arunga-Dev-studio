@@ -2,15 +2,22 @@
   "name": "arunga-dev-studio",
   "private": true,
   "version": "0.1.0",
-  "description": "Arunga Dev Studio — Think. Build. Collaborate. Ship.",
-  "engines": { "node": ">=23.6" },
-  "workspaces": ["packages/*", "services/*", "apps/*"],
+  "description": "Arunga Dev Studio \u2014 Think. Build. Collaborate. Ship.",
+  "engines": {
+    "node": ">=23.6"
+  },
+  "workspaces": [
+    "packages/*",
+    "services/*",
+    "apps/*"
+  ],
   "scripts": {
     "dev:api": "npm run dev -w @arunga/api",
     "dev:web": "npm run dev -w @arunga/web",
     "typecheck": "npm run typecheck --workspaces --if-present",
     "test": "npm run test --workspaces --if-present",
     "build": "npm run build --workspaces --if-present",
-    "verify": "npm run typecheck && npm test && npm run build"
+    "verify": "npm run typecheck && npm test && npm run build",
+    "start": "npm run start -w @arunga/api"
   }
 }

@@ -60,6 +60,8 @@ Data model for all rows below: migration 1 (`services/api/src/db/migrations.ts`)
 | R-129 | Loading / empty / error / retry states | `ui.tsx` | — | — | IMPLEMENTED | B1 (manual) | No automated UI tests yet (Playwright NOT_STARTED) |
 | R-130 | Accessibility basics (skip link, labels, focus ring, reduced motion, keyboard) | styles.css, components | — | — | IMPLEMENTED | Manual only | Automated a11y audit (axe) NOT_STARTED |
 | R-131 | Account deletion workflow | — | — | — | NOT_STARTED | — | Needs retention policy decision |
+| R-133 | Production-safe startup + no email-based admin bootstrap in production | — | `assertProductionSafe`, `grant-role` script | — | VERIFIED | T:hardening.test.ts, production smoke test | — |
+| R-134 | Same-origin serving of the web app by the API | — | `WEB_DIST_PATH` in `app.ts` | — | VERIFIED | T:hardening.test.ts, production smoke test | — |
 | R-132 | Payments disabled | — | `config.enablePayments = false` hard-coded | — | VERIFIED | `/admin/health` reports `disabled` | Activation requires approval |
 
 ## Phases 2–10 — not started (preserved scope)

@@ -1,8 +1,15 @@
 import { loadConfig } from './config.ts';
+import type { Config } from './config.ts';
 import { openDatabase } from './db/database.ts';
 import { createApp } from './app.ts';
 
-const config = loadConfig();
+let config: Config;
+try {
+  config = loadConfig();
+} catch (err) {
+  console.error(err instanceof Error ? err.message : err);
+  process.exit(1);
+}
 const db = openDatabase(config.databasePath);
 const { app, services } = createApp(db, config);
 

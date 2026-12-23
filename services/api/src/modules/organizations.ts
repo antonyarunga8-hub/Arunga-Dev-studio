@@ -261,7 +261,9 @@ export function organizationsRouter(s: Services): Router {
           run(db, 'INSERT INTO org_members (org_id, user_id, role, created_at) VALUES (?,?,?,?)', inv.org_id, me.id, inv.org_role, now);
         }
         if (inv.project_id && isProjectRole(inv.project_role)) {
-          run(db, 'INSERT OR REPLACE INTO project_members (project_id, user_id, role, created_at) VALUES (?,?,?,?)', inv.project_id, me.id, inv.project_role, now);
+          // Never change an existing project role through an invitation (prevents
+          // an owner being silently downgraded); role changes use the members API.
+          run(db, 'INSERT OR IGNORE INTO project_members (project_id, user_id, role, created_at) VALUES (?,?,?,?)', inv.project_id, me.id, inv.project_role, now);
         }
         run(db, "UPDATE invitations SET status = 'accepted', accepted_by = ?, accepted_at = ? WHERE id = ?", me.id, now, inv.id);
       });

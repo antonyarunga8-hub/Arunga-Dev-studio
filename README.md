@@ -29,7 +29,15 @@ npm run dev:web               # http://localhost:5173  (proxies /api to :4000)
 ```
 If you run the web app on another port, add that origin to `ALLOWED_ORIGINS`.
 
-Local test account used during verification (local database only, not a real credential): `admin@arunga.test` / `local-dev-only-password-01`. Any email listed in `PLATFORM_ADMIN_EMAILS` receives the platform-admin role when it registers.
+Local test account used during verification (local database only, not a real credential): `admin@arunga.test` / `local-dev-only-password-01`. Any email listed in `PLATFORM_ADMIN_EMAILS` receives the platform-admin role when it registers — **local/test only; ignored in production**. In production grant roles with `npm run grant-role -w @arunga/api -- <email> platform_admin`.
+
+## Production mode
+One Node process serves both the API and the built web app (same origin, so the session cookie stays first-party):
+```powershell
+npm run build
+$env:NODE_ENV='production'; $env:DATABASE_PATH='<persistent path>'; $env:ALLOWED_ORIGINS='https://<your site>'; $env:WEB_DIST_PATH='../../apps/web/dist'; npm start
+```
+Production refuses to start with development defaults.
 
 ## Verify
 ```powershell
@@ -37,4 +45,4 @@ npm run verify    # typecheck all workspaces, run all tests, build the web app
 ```
 
 ## Key documents
-[Audit](docs/IMPLEMENTATION_AUDIT.md) · [Traceability](docs/REQUIREMENTS_TRACEABILITY.md) · [Architecture](docs/SYSTEM_ARCHITECTURE.md) · [API](docs/API_SPECIFICATION.md) · [Schema](docs/DATABASE_SCHEMA.md) · [Threat model](docs/SECURITY_THREAT_MODEL.md) · [Costs & dependencies](docs/COST_AND_DEPENDENCY_REGISTER.md) · [Tests](docs/TEST_STRATEGY.md)
+[Audit](docs/IMPLEMENTATION_AUDIT.md) · [Traceability](docs/REQUIREMENTS_TRACEABILITY.md) · [Architecture](docs/SYSTEM_ARCHITECTURE.md) · [API](docs/API_SPECIFICATION.md) · [Schema](docs/DATABASE_SCHEMA.md) · [Threat model](docs/SECURITY_THREAT_MODEL.md) · [Costs & dependencies](docs/COST_AND_DEPENDENCY_REGISTER.md) · [Tests](docs/TEST_STRATEGY.md) · [Requirements matrix](docs/REQUIREMENTS_IMPLEMENTATION_MATRIX.md) · [Phase 2 plan](docs/PHASE_2_PLAN.md) · [Deployment](docs/DEPLOYMENT_AND_INFRASTRUCTURE.md)

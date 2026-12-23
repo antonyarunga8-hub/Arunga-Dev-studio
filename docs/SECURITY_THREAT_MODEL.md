@@ -34,3 +34,26 @@ User credentials; session tokens; organization/project data and membership; audi
 - **BYOK / secrets (Phase 9):** envelope encryption in a dedicated secrets store; never in browser storage or logs; no silent platform-key fallback.
 - **API Lab / connectors:** SSRF-safe egress proxy (block private/link-local/metadata ranges), webhook signature verification, sandbox/live separation.
 - **Mobile:** tokens in Keychain/Keystore; lock-screen notifications hide content by default.
+
+## Post-commit security review (2026-12-23)
+
+Reviewed: authentication and sessions, CSRF, rate limiting, tenant isolation, org/project RBAC, audit logging, admin access, input validation, API security, production error handling, sensitive-data exposure.
+
+### Fixed during the review (tests added in `hardening.test.ts`)
+| Finding | Severity | Fix |
+|---|---|---|
+| `PLATFORM_ADMIN_EMAILS` granted platform admin to whoever registered that email first. With no email verification, a public deployment could be taken over by registering the address before the owner | **High** (public deployment) | Ignored when `NODE_ENV=production`; operators use `npm run grant-role -w @arunga/api -- <email> platform_admin`, which writes an audit event |
+| Accepting a project invitation used `INSERT OR REPLACE`, so an existing project owner/lead could be silently downgraded (possibly leaving no owner) | Medium | `INSERT OR IGNORE`; role changes go through the members API, which has last-owner protection |
+| Production could start with development defaults (relative SQLite path, no allowed origins, `http://` origins) | Medium | `assertProductionSafe` refuses to start |
+
+### Confirmed adequate (with test evidence)
+Hashed session tokens; HttpOnly + SameSite=Lax + Secure in production (production smoke test); CSRF token on every cookie-authenticated mutation; Origin allow-list; 404 for cross-tenant resources (10 probes); role-escalation guards; append-only redacted audit including denials; admin routes return 401/403 to non-platform users; Zod validation with strict objects and a 100 kB body limit; 500s return no internals; no request bodies in the request log.
+
+### Residual risks (accepted for now, tracked)
+1. **No email verification.** Anyone can register any address. Invitations still need the one-time token, but `/invitations/mine` reveals pending invitation org names to whoever holds the address. Fix: email verification (needs an email provider, which needs approval).
+2. **Bearer tokens obtainable from a browser** by sending `client: "mobile"` at login; such a token is readable by script. It still requires the password. Fix: restrict native issuance to a dedicated native auth flow (PKCE) when mobile ships.
+3. **Per-process rate limiter.** Single instance only.
+4. **Unbounded request log and idempotency table.** Needs retention jobs.
+5. **No account lockout or MFA.**
+6. **No automated dependency/secret scanning in CI.** There is no CI yet.
+7. **Code execution:** none exists. The UI labels the workspace "not available yet". No execution path will ship without the isolated environment described above.

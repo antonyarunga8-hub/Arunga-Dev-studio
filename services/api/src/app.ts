@@ -1,4 +1,6 @@
 import express from 'express';
+import { existsSync } from 'node:fs';
+import { join, resolve } from 'node:path';
 import helmet from 'helmet';
 import type { Config } from './config.ts';
 import type { Db } from './db/database.ts';
@@ -34,6 +36,21 @@ export function createApp(db: Db, config: Config) {
 
   app.get('/api/v1/openapi.json', (_req, res) => { res.json(buildOpenApi()); });
   for (const r of routers) app.use(r);
+
+  // Optional: serve the built web app from the same origin so the session cookie
+  // stays first-party (SameSite=Lax) without relaxing CORS or cookie settings.
+  if (config.webDistPath) {
+    const dist = resolve(config.webDistPath);
+    if (!existsSync(join(dist, 'index.html'))) throw new Error(`WEB_DIST_PATH has no index.html: ${dist}`);
+    app.use(express.static(dist, { index: false, maxAge: '1h', setHeaders: (res, path) => {
+      if (path.includes(`${join('assets', '')}`)) res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+    } }));
+    app.get(/^(?!\/api(\/|$)).*/, (req, res, next) => {
+      if (!req.accepts('html')) return next();
+      res.setHeader('Cache-Control', 'no-cache');
+      res.sendFile(join(dist, 'index.html'));
+    });
+  }
 
   app.use((req, _res, next) => next(new AppError(404, 'NOT_FOUND', `No route for ${req.method} ${req.path}`)));
   app.use(errorHandler(services));

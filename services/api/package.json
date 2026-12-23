@@ -8,7 +8,8 @@
     "start": "node --env-file-if-exists=../../.env src/server.ts",
     "test": "node --test --test-concurrency=1 test/",
     "typecheck": "tsc --noEmit -p tsconfig.json",
-    "openapi": "node scripts/export-openapi.ts"
+    "openapi": "node scripts/export-openapi.ts",
+    "grant-role": "node --env-file-if-exists=../../.env scripts/grant-role.ts"
   },
   "dependencies": {
     "@arunga/permissions": "0.1.0",
