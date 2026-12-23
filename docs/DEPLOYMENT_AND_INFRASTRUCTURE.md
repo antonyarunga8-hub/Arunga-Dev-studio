@@ -46,8 +46,15 @@ The production database must not be the local development SQLite file, and must 
 | C. MongoDB adapter + new free M0 cluster in a **separate** Atlas project | Larger rewrite of data layer | Yes | Existing Atlas account, but a new project; must not touch ArungaStudio's cluster | Needs owner approval to use that account |
 | D. Free PaaS instance with ephemeral disk + SQLite | None | **No** — data wiped on restart/redeploy | Free | Only acceptable as a clearly labelled demo; not production |
 
-## Blockers
-To be completed after the hosting-access check in the delivery report.
+## Blockers (hosting-access check, 2026-12-23)
+
+| Need | What exists | Why it doesn't suffice | Owner decision needed |
+|---|---|---|---|
+| A Node.js host for the single service | Render Free (existing ArungaStudio account, per blueprint §26.1). No Render CLI or API key on this machine; creating a service is a dashboard action | Render Free's filesystem is ephemeral: the SQLite file is wiped on restart, spin-down and redeploy, so all accounts and projects would be lost | Approve one of the database options (A–D), and either create the Render service yourself or let me drive the dashboard in the browser while you're signed in |
+| Persistent production database | None for Dev Studio. ArungaStudio's Atlas M0 must not be used | Options A–C all involve cost, a new account or a new project, and B/C need a data-layer adapter | Choose A, B or C (or D as an explicitly labelled, data-losing demo) |
+| Static hosting for the web app | Firebase CLI is signed in on this machine (ArungaStudio's account) | Static hosting can't run the API, and a separate API site breaks the first-party session cookie. Using ArungaStudio's Firebase project is out of bounds, and a new Firebase project only solves the static half | Not needed if the single-service model is used |
+
+Nothing has been provisioned. No accounts, projects, services, databases or DNS records were created.
 
 ## Rollback
 Each deploy is one git commit. Roll back by redeploying the previous commit. Schema migrations are forward-only and additive, so older code runs against a newer schema. A destructive migration would need a backup and an approved recovery plan first.

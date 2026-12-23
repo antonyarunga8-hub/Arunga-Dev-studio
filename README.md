@@ -29,7 +29,7 @@ npm run dev:web               # http://localhost:5173  (proxies /api to :4000)
 ```
 If you run the web app on another port, add that origin to `ALLOWED_ORIGINS`.
 
-Local test account used during verification (local database only, not a real credential): `admin@arunga.test` / `local-dev-only-password-01`. Any email listed in `PLATFORM_ADMIN_EMAILS` receives the platform-admin role when it registers — **local/test only; ignored in production**. In production grant roles with `npm run grant-role -w @arunga/api -- <email> platform_admin`.
+For a local admin account, put your test email in `PLATFORM_ADMIN_EMAILS` in `.env`, then register with it. Any email listed in `PLATFORM_ADMIN_EMAILS` receives the platform-admin role when it registers — **local/test only; ignored in production**. In production grant roles with `npm run grant-role -w @arunga/api -- <email> platform_admin`.
 
 ## Production mode
 One Node process serves both the API and the built web app (same origin, so the session cookie stays first-party):
