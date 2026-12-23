@@ -1,0 +1,17 @@
+/* ArungaStudio brand tokens (blueprint §2.1). Keep in sync with tokens.ts. */
+:root {
+  --ads-navy-900: #081426;
+  --ads-navy-700: #102B50;
+  --ads-blue-500: #287BFA;
+  --ads-blue-200: #A8D5FF;
+  --ads-off-white: #F4F7FC;
+  --ads-teal-500: #0D9B91;
+  --ads-danger: #FF6B6B;
+  --ads-warning: #F5B841;
+  --ads-surface-glass: rgba(16, 43, 80, 0.55);
+  --ads-border-luminous: rgba(168, 213, 255, 0.16);
+  --ads-radius: 12px;
+  --ads-font-sans: "Inter", "Segoe UI", system-ui, -apple-system, sans-serif;
+  --ads-font-mono: "JetBrains Mono", "Cascadia Code", Consolas, monospace;
+  --ads-focus-ring: 0 0 0 3px rgba(40, 123, 250, 0.55);
+}

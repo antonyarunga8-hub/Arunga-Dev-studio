@@ -1,0 +1,7 @@
+{
+  "name": "@arunga/design-tokens",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "exports": { ".": "./tokens.ts", "./tokens.css": "./tokens.css" }
+}
