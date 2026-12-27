@@ -9,18 +9,21 @@
     "test": "node --test --test-concurrency=1 test/",
     "typecheck": "tsc --noEmit -p tsconfig.json",
     "openapi": "node scripts/export-openapi.ts",
-    "grant-role": "node --env-file-if-exists=../../.env scripts/grant-role.ts"
+    "grant-role": "node --env-file-if-exists=../../.env scripts/grant-role.ts",
+    "test:mongodb": "node --env-file-if-exists=../../.env.test --test --test-concurrency=1 test/"
   },
   "dependencies": {
     "@arunga/permissions": "0.1.0",
     "express": "^5.3.0",
     "helmet": "^8.3.1",
+    "mongodb": "^6.22.0",
     "zod": "^4.6.7"
   },
   "devDependencies": {
     "@types/express": "^5.0.6",
     "@types/node": "^26.6.12",
     "@types/supertest": "^7.2.1",
+    "mongodb-memory-server": "^10.4.3",
     "supertest": "^7.3.2",
     "typescript": "^5.9.3"
   }

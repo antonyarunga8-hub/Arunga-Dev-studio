@@ -1,8 +1,7 @@
 import type { Request, Response, Router } from 'express';
 import { z } from 'zod';
 import { AppError } from './errors.ts';
-import { one, run } from '../db/database.ts';
-import type { Db } from '../db/database.ts';
+import type { Store } from '../store/types.ts';
 import { sha256, nowIso } from './crypto.ts';
 
 export type AuthMode = 'public' | 'session' | 'platform';
@@ -52,7 +51,7 @@ export function zodIssues(err: z.ZodError) {
 export function route<B extends z.ZodType = z.ZodUnknown, Q extends z.ZodType = z.ZodUnknown>(
   router: Router,
   prefix: string,
-  db: Db,
+  store: Store,
   def: RouteDef<B, Q>,
 ): void {
   const fullPath = prefix + def.path;
@@ -87,12 +86,7 @@ export function route<B extends z.ZodType = z.ZodUnknown, Q extends z.ZodType = 
     if (idemKey && ctx.user) {
       if (idemKey.length > 128) throw new AppError(422, 'VALIDATION_FAILED', 'Idempotency-Key too long');
       const reqHash = sha256(JSON.stringify(body ?? null));
-      const prior = one<{ request_hash: string; status: number; response_json: string; method: string; path: string }>(
-        db,
-        'SELECT * FROM idempotency_keys WHERE user_id = ? AND idem_key = ?',
-        ctx.user.id,
-        idemKey,
-      );
+      const prior = await store.getIdempotency(ctx.user.id, idemKey);
       if (prior) {
         if (prior.request_hash !== reqHash || prior.method !== req.method || prior.path !== req.path) {
           throw new AppError(422, 'IDEMPOTENCY_MISMATCH', 'Idempotency-Key was already used with a different request');
@@ -102,13 +96,14 @@ export function route<B extends z.ZodType = z.ZodUnknown, Q extends z.ZodType = 
         return;
       }
       const origJson = res.json.bind(res);
+      let pendingIdem: Promise<void> | null = null;
+      res.on('finish', () => { pendingIdem?.catch(() => { /* replay record is best-effort */ }); });
       res.json = (payload: unknown) => {
         if (res.statusCode < 500) {
-          run(
-            db,
-            'INSERT OR IGNORE INTO idempotency_keys (user_id, idem_key, method, path, request_hash, status, response_json, created_at) VALUES (?,?,?,?,?,?,?,?)',
-            ctx.user!.id, idemKey, req.method, req.path, reqHash, res.statusCode, JSON.stringify(payload), nowIso(),
-          );
+          pendingIdem = store.putIdempotency({
+            user_id: ctx.user!.id, idem_key: idemKey, method: req.method, path: req.path, request_hash: reqHash,
+            status: res.statusCode, response_json: JSON.stringify(payload), created_at: nowIso(),
+          });
         }
         return origJson(payload);
       };

@@ -1,5 +1,5 @@
 import type { PlatformRole } from '@arunga/permissions';
-import type { Db } from '../db/database.ts';
+import type { Store } from '../store/types.ts';
 import type { Config } from '../config.ts';
 import type { Logger } from './logger.ts';
 
@@ -21,7 +21,7 @@ export interface RequestCtx {
 }
 
 export interface Services {
-  db: Db;
+  store: Store;
   config: Config;
   log: Logger;
 }

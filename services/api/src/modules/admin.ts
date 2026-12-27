@@ -2,7 +2,6 @@
 // Shows only metadata already stored without secrets or request bodies.
 import { Router } from 'express';
 import { z } from 'zod';
-import { all, one } from '../db/database.ts';
 import type { Services } from '../lib/context.ts';
 import { nowIso } from '../lib/crypto.ts';
 import { route } from '../lib/route.ts';
@@ -13,7 +12,7 @@ const STARTED_AT = new Date().toISOString();
 export function adminRouter(s: Services): Router {
   const r = Router();
   const P = '/api/v1';
-  const db = s.db;
+  const db = s.store;
 
   route(r, P, db, {
     method: 'get', path: '/health/live', tag: 'Health', auth: 'public',
@@ -24,12 +23,12 @@ export function adminRouter(s: Services): Router {
   route(r, P, db, {
     method: 'get', path: '/health/ready', tag: 'Health', auth: 'public',
     summary: 'Readiness: database reachable and migrated',
-    handler: (_req, res) => {
+    handler: async (_req, res) => {
       try {
-        const m = one<{ v: number }>(db, 'SELECT MAX(id) AS v FROM schema_migrations');
-        res.json({ status: 'ready', checks: { database: 'ok', schemaVersion: Number(m?.v ?? 0) } });
+        const { schemaVersion } = await db.ping();
+        res.json({ status: 'ready', checks: { database: 'ok', driver: db.driver, schemaVersion } });
       } catch {
-        res.status(503).json({ status: 'not_ready', checks: { database: 'failed' } });
+        res.status(503).json({ status: 'not_ready', checks: { database: 'failed', driver: db.driver } });
       }
     },
   });
@@ -37,33 +36,34 @@ export function adminRouter(s: Services): Router {
   route(r, P, db, {
     method: 'get', path: '/admin/health', tag: 'Admin', auth: 'platform',
     summary: 'Operational overview computed from live data',
-    handler: (_req, res) => {
+    handler: async (_req, res) => {
       const since = new Date(Date.now() - 3_600_000).toISOString();
-      const count = (sql: string, ...p: unknown[]) => Number(one<{ c: number }>(db, sql, ...p)!.c);
+      const [totals, recent, authFailures, permissionDenials] = await Promise.all([
+        db.counts(nowIso()),
+        db.requestLogDurationsSince(since),
+        db.countAudit({ since, action: 'auth.login', outcome: 'failure' }),
+        db.countAudit({ since, outcome: 'denied' }),
+      ]);
       res.json({
         generatedAt: nowIso(),
         processStartedAt: STARTED_AT,
         uptimeSeconds: Math.round(process.uptime()),
         memoryRssMb: Math.round(process.memoryUsage().rss / 1048576),
-        totals: {
-          users: count('SELECT COUNT(*) AS c FROM users'),
-          organizations: count('SELECT COUNT(*) AS c FROM organizations'),
-          projects: count('SELECT COUNT(*) AS c FROM projects'),
-          activeSessions: count('SELECT COUNT(*) AS c FROM sessions WHERE revoked_at IS NULL AND expires_at > ?', nowIso()),
-        },
+        totals,
         lastHour: {
-          requests: count('SELECT COUNT(*) AS c FROM request_log WHERE occurred_at > ?', since),
-          serverErrors: count('SELECT COUNT(*) AS c FROM request_log WHERE occurred_at > ? AND status >= 500', since),
-          clientErrors: count('SELECT COUNT(*) AS c FROM request_log WHERE occurred_at > ? AND status BETWEEN 400 AND 499', since),
-          authFailures: count("SELECT COUNT(*) AS c FROM audit_events WHERE occurred_at > ? AND action = 'auth.login' AND outcome = 'failure'", since),
-          permissionDenials: count("SELECT COUNT(*) AS c FROM audit_events WHERE occurred_at > ? AND outcome = 'denied'", since),
-          rateLimited: count("SELECT COUNT(*) AS c FROM request_log WHERE occurred_at > ? AND error_code = 'RATE_LIMITED'", since),
-          p95LatencyMs: p95(all<{ d: number }>(db, 'SELECT duration_ms AS d FROM request_log WHERE occurred_at > ? ORDER BY duration_ms', since).map((x) => Number(x.d))),
+          requests: recent.length,
+          serverErrors: recent.filter((x) => Number(x.status) >= 500).length,
+          clientErrors: recent.filter((x) => Number(x.status) >= 400 && Number(x.status) <= 499).length,
+          authFailures,
+          permissionDenials,
+          rateLimited: recent.filter((x) => x.error_code === 'RATE_LIMITED').length,
+          p95LatencyMs: p95(recent.map((x) => Number(x.duration_ms)).sort((a, b) => a - b)),
         },
         // Subsystems that do not exist yet are reported honestly rather than shown as healthy.
         subsystems: {
           api: 'operational',
           database: 'operational',
+          databaseDriver: db.driver,
           aiOrchestrator: 'not_implemented',
           executionBroker: 'not_implemented',
           collaboration: 'not_implemented',
@@ -89,23 +89,13 @@ export function adminRouter(s: Services): Router {
       to: z.iso.datetime().optional(),
       limit: z.coerce.number().int().min(1).max(500).default(100),
     }),
-    handler: (_req, res, { query }) => {
-      const where: string[] = [];
-      const params: unknown[] = [];
-      if (query.requestId) { where.push('r.request_id = ?'); params.push(query.requestId); }
-      if (query.userId) { where.push('r.user_id = ?'); params.push(query.userId); }
-      if (query.route) { where.push('r.route LIKE ?'); params.push(`%${query.route}%`); }
-      if (query.method) { where.push('r.method = ?'); params.push(query.method); }
-      if (query.statusClass) { const b = Number(query.statusClass[0]) * 100; where.push('r.status BETWEEN ? AND ?'); params.push(b, b + 99); }
-      if (query.errorCode) { where.push('r.error_code = ?'); params.push(query.errorCode); }
-      if (query.from) { where.push('r.occurred_at >= ?'); params.push(query.from); }
-      if (query.to) { where.push('r.occurred_at <= ?'); params.push(query.to); }
-      const rows = all(
-        db,
-        `SELECT r.*, u.email AS user_email FROM request_log r LEFT JOIN users u ON u.id = r.user_id
-         ${where.length ? 'WHERE ' + where.join(' AND ') : ''} ORDER BY r.id DESC LIMIT ?`,
-        ...params, query.limit,
-      );
+    handler: async (_req, res, { query }) => {
+      const b = query.statusClass ? Number(query.statusClass[0]) * 100 : undefined;
+      const rows = await db.queryRequestLog({
+        requestId: query.requestId, userId: query.userId, routeContains: query.route, method: query.method,
+        statusMin: b, statusMax: b !== undefined ? b + 99 : undefined, errorCode: query.errorCode,
+        from: query.from, to: query.to, limit: query.limit,
+      });
       res.json({
         requests: rows.map((x) => ({
           requestId: x.request_id, occurredAt: x.occurred_at, method: x.method, route: x.route, path: x.path,
@@ -118,10 +108,10 @@ export function adminRouter(s: Services): Router {
   route(r, P, db, {
     method: 'get', path: '/admin/requests/:requestId', tag: 'Admin', auth: 'platform',
     summary: 'Full lifecycle of one request: log entry plus audit events it produced',
-    handler: (req, res) => {
+    handler: async (req, res) => {
       const rid = String(req.params.requestId);
-      const entries = all(db, 'SELECT * FROM request_log WHERE request_id = ? ORDER BY id', rid);
-      const events = all(db, 'SELECT e.*, u.email AS actor_email FROM audit_events e LEFT JOIN users u ON u.id = e.actor_user_id WHERE e.request_id = ? ORDER BY e.occurred_at', rid);
+      const entries = (await db.queryRequestLog({ requestId: rid, limit: 50 })).reverse();
+      const events = await db.queryAudit({ requestId: rid, limit: 500, ascending: true });
       res.json({
         requestId: rid,
         found: entries.length > 0,
@@ -142,19 +132,8 @@ export function adminRouter(s: Services): Router {
       actorUserId: z.uuid().optional(),
       limit: z.coerce.number().int().min(1).max(500).default(100),
     }),
-    handler: (_req, res, { query }) => {
-      const where: string[] = [];
-      const params: unknown[] = [];
-      if (query.action) { where.push('e.action = ?'); params.push(query.action); }
-      if (query.outcome) { where.push('e.outcome = ?'); params.push(query.outcome); }
-      if (query.orgId) { where.push('e.org_id = ?'); params.push(query.orgId); }
-      if (query.actorUserId) { where.push('e.actor_user_id = ?'); params.push(query.actorUserId); }
-      const rows = all(
-        db,
-        `SELECT e.*, u.email AS actor_email FROM audit_events e LEFT JOIN users u ON u.id = e.actor_user_id
-         ${where.length ? 'WHERE ' + where.join(' AND ') : ''} ORDER BY e.occurred_at DESC LIMIT ?`,
-        ...params, query.limit,
-      );
+    handler: async (_req, res, { query }) => {
+      const rows = await db.queryAudit({ action: query.action, outcome: query.outcome, orgId: query.orgId, actorUserId: query.actorUserId, limit: query.limit });
       res.json({ events: rows.map(auditRowToJson) });
     },
   });

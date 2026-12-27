@@ -1,6 +1,5 @@
 import type { Request } from 'express';
-import { run } from '../db/database.ts';
-import type { Db } from '../db/database.ts';
+import type { Store } from '../store/types.ts';
 import { newId, nowIso } from '../lib/crypto.ts';
 import { redact } from '../lib/logger.ts';
 
@@ -16,27 +15,25 @@ export interface AuditInput {
 }
 
 /** Append-only audit trail. Metadata is redacted before storage. */
-export function audit(db: Db, req: Request, e: AuditInput): void {
-  run(
-    db,
-    `INSERT INTO audit_events (id, occurred_at, actor_user_id, org_id, project_id, action, target_type, target_id, outcome, request_id, ip, metadata_json)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-    newId(),
-    nowIso(),
-    e.actorUserId !== undefined ? e.actorUserId : (req.ctx?.user?.id ?? null),
-    e.orgId ?? null,
-    e.projectId ?? null,
-    e.action,
-    e.targetType ?? null,
-    e.targetId ?? null,
-    e.outcome ?? 'success',
-    req.ctx?.requestId ?? null,
-    req.ctx?.ip ?? null,
-    JSON.stringify(redact(e.metadata ?? {})),
-  );
+export async function audit(store: Store, req: Request, e: AuditInput): Promise<void> {
+  await store.insertAudit({
+    id: newId(),
+    occurred_at: nowIso(),
+    actor_user_id: e.actorUserId !== undefined ? e.actorUserId : (req.ctx?.user?.id ?? null),
+    org_id: e.orgId ?? null,
+    project_id: e.projectId ?? null,
+    action: e.action,
+    target_type: e.targetType ?? null,
+    target_id: e.targetId ?? null,
+    outcome: e.outcome ?? 'success',
+    request_id: req.ctx?.requestId ?? null,
+    ip: req.ctx?.ip ?? null,
+    metadata_json: JSON.stringify(redact(e.metadata ?? {})),
+  });
 }
 
-export function auditRowToJson(r: Record<string, unknown>) {
+export function auditRowToJson(row: object) {
+  const r = row as Record<string, unknown>;
   return {
     id: r.id,
     occurredAt: r.occurred_at,

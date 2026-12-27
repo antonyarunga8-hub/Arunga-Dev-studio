@@ -1,13 +1,13 @@
 import { Router } from 'express';
 import type { Request, Response } from 'express';
 import { z } from 'zod';
-import { all, one, run, tx } from '../db/database.ts';
 import type { Services } from '../lib/context.ts';
 import { AppError, conflict, notFound } from '../lib/errors.ts';
 import { DUMMY_HASH_PROMISE, hashPassword, newId, newToken, nowIso, sha256, verifyPassword } from '../lib/crypto.ts';
 import { route } from '../lib/route.ts';
 import { SESSION_COOKIE } from '../middleware/core.ts';
 import { audit } from './audit.ts';
+import { DuplicateKeyError } from '../store/types.ts';
 
 export const DEFAULT_SETTINGS = {
   theme: 'dark' as const,
@@ -21,7 +21,10 @@ export const DEFAULT_SETTINGS = {
 const email = z.email().max(254).transform((v) => v.toLowerCase());
 const password = z.string().min(12, 'Password must be at least 12 characters').max(256);
 
-export function publicUser(u: Record<string, unknown>) {
+export function publicUser(u: object) {
+  return publicUserRow(u as Record<string, unknown>);
+}
+function publicUserRow(u: Record<string, unknown>) {
   return {
     id: u.id,
     email: u.email,
@@ -32,18 +35,17 @@ export function publicUser(u: Record<string, unknown>) {
   };
 }
 
-function startSession(s: Services, req: Request, res: Response, userId: string) {
+async function startSession(s: Services, req: Request, res: Response, userId: string) {
   const token = newToken();
   const csrfToken = newToken(24);
   const now = new Date();
   const expires = new Date(now.getTime() + s.config.sessionTtlDays * 86_400_000);
   const sessionId = newId();
-  run(
-    s.db,
-    'INSERT INTO sessions (id, user_id, token_hash, csrf_token, user_agent, ip, created_at, last_seen_at, expires_at) VALUES (?,?,?,?,?,?,?,?,?)',
-    sessionId, userId, sha256(token), csrfToken, (req.get('user-agent') ?? '').slice(0, 300), req.ctx.ip,
-    now.toISOString(), now.toISOString(), expires.toISOString(),
-  );
+  await s.store.insertSession({
+    id: sessionId, user_id: userId, token_hash: sha256(token), csrf_token: csrfToken,
+    user_agent: (req.get('user-agent') ?? '').slice(0, 300), ip: req.ctx.ip,
+    created_at: now.toISOString(), last_seen_at: now.toISOString(), expires_at: expires.toISOString(), revoked_at: null,
+  });
   res.cookie(SESSION_COOKIE, token, {
     httpOnly: true,
     sameSite: 'lax',
@@ -58,47 +60,51 @@ export function authRouter(s: Services): Router {
   const r = Router();
   const P = '/api/v1/auth';
 
-  route(r, P, s.db, {
+  route(r, P, s.store, {
     method: 'post', path: '/register', tag: 'Auth', auth: 'public', rateLimit: 'auth',
     summary: 'Create an account and start a session',
     body: z.object({ email, password, displayName: z.string().trim().min(1).max(80) }),
     audit: ['auth.register'],
     responses: { 201: 'Account created', 409: 'Email already registered' },
     handler: async (req, res, { body }) => {
-      if (one(s.db, 'SELECT id FROM users WHERE email = ?', body.email)) throw conflict('An account with this email already exists');
+      if (await s.store.getUserByEmail(body.email)) throw conflict('An account with this email already exists');
       const passwordHash = await hashPassword(body.password);
       const id = newId();
       const now = nowIso();
       const platformRole = s.config.platformAdminEmails.includes(body.email) ? 'platform_admin' : null;
-      run(
-        s.db,
-        'INSERT INTO users (id, email, display_name, password_hash, platform_role, settings_json, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?)',
-        id, body.email, body.displayName, passwordHash, platformRole, '{}', now, now,
-      );
-      const sess = startSession(s, req, res, id);
-      audit(s.db, req, { action: 'auth.register', actorUserId: id, targetType: 'user', targetId: id });
-      const user = one(s.db, 'SELECT * FROM users WHERE id = ?', id)!;
+      try {
+        await s.store.insertUser({
+          id, email: body.email, display_name: body.displayName, password_hash: passwordHash, platform_role: platformRole,
+          settings_json: '{}', status: 'active', created_at: now, updated_at: now,
+        });
+      } catch (err) {
+        if (err instanceof DuplicateKeyError) throw conflict('An account with this email already exists');
+        throw err;
+      }
+      const sess = await startSession(s, req, res, id);
+      await audit(s.store, req, { action: 'auth.register', actorUserId: id, targetType: 'user', targetId: id });
+      const user = (await s.store.getUserById(id))!;
       res.status(201).json({ user: publicUser(user), csrfToken: sess.csrfToken, expiresAt: sess.expiresAt });
     },
   });
 
-  route(r, P, s.db, {
+  route(r, P, s.store, {
     method: 'post', path: '/login', tag: 'Auth', auth: 'public', rateLimit: 'auth',
     summary: 'Sign in with email and password',
     body: z.object({ email, password: z.string().min(1).max(256), client: z.enum(['web', 'mobile', 'desktop']).default('web') }),
     audit: ['auth.login'],
     responses: { 200: 'Signed in', 401: 'Invalid credentials' },
     handler: async (req, res, { body }) => {
-      const user = one<Record<string, string>>(s.db, 'SELECT * FROM users WHERE email = ?', body.email);
+      const user = await s.store.getUserByEmail(body.email);
       const ok = user
         ? await verifyPassword(body.password, user.password_hash)
         : (await verifyPassword(body.password, await DUMMY_HASH_PROMISE), false);
       if (!user || !ok || user.status !== 'active') {
-        audit(s.db, req, { action: 'auth.login', outcome: 'failure', actorUserId: user?.id ?? null, metadata: { reason: 'invalid_credentials' } });
+        await audit(s.store, req, { action: 'auth.login', outcome: 'failure', actorUserId: user?.id ?? null, metadata: { reason: 'invalid_credentials' } });
         throw new AppError(401, 'UNAUTHENTICATED', 'Invalid email or password');
       }
-      const sess = startSession(s, req, res, user.id);
-      audit(s.db, req, { action: 'auth.login', actorUserId: user.id, targetType: 'session', targetId: sess.sessionId, metadata: { client: body.client } });
+      const sess = await startSession(s, req, res, user.id);
+      await audit(s.store, req, { action: 'auth.login', actorUserId: user.id, targetType: 'session', targetId: sess.sessionId, metadata: { client: body.client } });
       res.json({
         user: publicUser(user),
         csrfToken: sess.csrfToken,
@@ -109,35 +115,31 @@ export function authRouter(s: Services): Router {
     },
   });
 
-  route(r, P, s.db, {
+  route(r, P, s.store, {
     method: 'get', path: '/session', tag: 'Auth', auth: 'session',
     summary: 'Current user and CSRF token',
-    handler: (req, res) => {
-      const user = one(s.db, 'SELECT * FROM users WHERE id = ?', req.ctx.user!.id)!;
+    handler: async (req, res) => {
+      const user = (await s.store.getUserById(req.ctx.user!.id))!;
       res.json({ user: publicUser(user), csrfToken: req.ctx.csrfToken });
     },
   });
 
-  route(r, P, s.db, {
+  route(r, P, s.store, {
     method: 'post', path: '/logout', tag: 'Auth', auth: 'session',
     summary: 'Revoke the current session', audit: ['auth.logout'],
-    handler: (req, res) => {
-      run(s.db, 'UPDATE sessions SET revoked_at = ? WHERE id = ?', nowIso(), req.ctx.sessionId);
-      audit(s.db, req, { action: 'auth.logout', targetType: 'session', targetId: req.ctx.sessionId });
+    handler: async (req, res) => {
+      await s.store.revokeSession(req.ctx.sessionId!, nowIso());
+      await audit(s.store, req, { action: 'auth.logout', targetType: 'session', targetId: req.ctx.sessionId });
       res.clearCookie(SESSION_COOKIE, { path: '/' });
       res.status(204).end();
     },
   });
 
-  route(r, P, s.db, {
+  route(r, P, s.store, {
     method: 'get', path: '/sessions', tag: 'Auth', auth: 'session',
     summary: 'List my active sessions (device management)',
-    handler: (req, res) => {
-      const rows = all(
-        s.db,
-        'SELECT id, user_agent, ip, created_at, last_seen_at, expires_at FROM sessions WHERE user_id = ? AND revoked_at IS NULL AND expires_at > ? ORDER BY last_seen_at DESC',
-        req.ctx.user!.id, nowIso(),
-      );
+    handler: async (req, res) => {
+      const rows = await s.store.listActiveSessions(req.ctx.user!.id, nowIso());
       res.json({
         sessions: rows.map((x) => ({
           id: x.id, userAgent: x.user_agent, ip: x.ip, createdAt: x.created_at, lastSeenAt: x.last_seen_at,
@@ -147,35 +149,32 @@ export function authRouter(s: Services): Router {
     },
   });
 
-  route(r, P, s.db, {
+  route(r, P, s.store, {
     method: 'delete', path: '/sessions/:sessionId', tag: 'Auth', auth: 'session',
     summary: 'Revoke one of my sessions', audit: ['auth.session.revoke'],
-    handler: (req, res) => {
+    handler: async (req, res) => {
       const sid = String(req.params.sessionId);
-      const row = one(s.db, 'SELECT id FROM sessions WHERE id = ? AND user_id = ? AND revoked_at IS NULL', sid, req.ctx.user!.id);
+      const row = await s.store.getActiveSessionOfUser(sid, req.ctx.user!.id);
       if (!row) throw notFound('Session');
-      run(s.db, 'UPDATE sessions SET revoked_at = ? WHERE id = ?', nowIso(), sid);
-      audit(s.db, req, { action: 'auth.session.revoke', targetType: 'session', targetId: sid });
+      await s.store.revokeSession(sid, nowIso());
+      await audit(s.store, req, { action: 'auth.session.revoke', targetType: 'session', targetId: sid });
       res.status(204).end();
     },
   });
 
-  route(r, P, s.db, {
+  route(r, P, s.store, {
     method: 'post', path: '/password', tag: 'Auth', auth: 'session', rateLimit: 'auth',
     summary: 'Change password and revoke all other sessions', audit: ['auth.password.change'],
     body: z.object({ currentPassword: z.string().min(1).max(256), newPassword: password }),
     handler: async (req, res, { body }) => {
-      const user = one<Record<string, string>>(s.db, 'SELECT * FROM users WHERE id = ?', req.ctx.user!.id)!;
+      const user = (await s.store.getUserById(req.ctx.user!.id))!;
       if (!(await verifyPassword(body.currentPassword, user.password_hash))) {
-        audit(s.db, req, { action: 'auth.password.change', outcome: 'failure' });
+        await audit(s.store, req, { action: 'auth.password.change', outcome: 'failure' });
         throw new AppError(401, 'UNAUTHENTICATED', 'Current password is incorrect');
       }
       const hash = await hashPassword(body.newPassword);
-      tx(s.db, () => {
-        run(s.db, 'UPDATE users SET password_hash = ?, updated_at = ? WHERE id = ?', hash, nowIso(), user.id);
-        run(s.db, 'UPDATE sessions SET revoked_at = ? WHERE user_id = ? AND id != ? AND revoked_at IS NULL', nowIso(), user.id, req.ctx.sessionId);
-      });
-      audit(s.db, req, { action: 'auth.password.change', targetType: 'user', targetId: user.id });
+      await s.store.changePassword(user.id, hash, req.ctx.sessionId, nowIso());
+      await audit(s.store, req, { action: 'auth.password.change', targetType: 'user', targetId: user.id });
       res.status(204).end();
     },
   });

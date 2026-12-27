@@ -1,7 +1,6 @@
 import type { NextFunction, Request, Response } from 'express';
 import { randomUUID } from 'node:crypto';
 import { AppError } from '../lib/errors.ts';
-import { one, run } from '../db/database.ts';
 import type { Services } from '../lib/context.ts';
 import { sha256, nowIso } from '../lib/crypto.ts';
 import { isPlatformRole } from './roles.ts';
@@ -36,8 +35,9 @@ export function parseCookies(header: string | undefined): Record<string, string>
 }
 
 /** Resolves the session from the HttpOnly cookie or a bearer token. Never throws for missing auth. */
-export function loadSession({ db }: Services) {
-  return (req: Request, _res: Response, next: NextFunction) => {
+export function loadSession({ store }: Services) {
+  return async (req: Request, _res: Response, next: NextFunction) => {
+    try {
     const auth = req.get('authorization');
     let token: string | undefined;
     let via: 'cookie' | 'bearer' | null = null;
@@ -49,24 +49,24 @@ export function loadSession({ db }: Services) {
       via = token ? 'cookie' : null;
     }
     if (!token) return next();
-    const row = one<Record<string, string | null>>(
-      db,
-      `SELECT s.id AS sid, s.csrf_token, s.expires_at, s.revoked_at, u.id, u.email, u.display_name, u.platform_role, u.status
-       FROM sessions s JOIN users u ON u.id = s.user_id WHERE s.token_hash = ?`,
-      sha256(token),
-    );
-    if (!row || row.revoked_at || String(row.expires_at) <= nowIso() || row.status !== 'active') return next();
+    const found = await store.findSessionByTokenHash(sha256(token));
+    if (!found) return next();
+    const { session, user } = found;
+    if (session.revoked_at || session.expires_at <= nowIso() || user.status !== 'active') return next();
     req.ctx.user = {
-      id: String(row.id),
-      email: String(row.email),
-      displayName: String(row.display_name),
-      platformRole: isPlatformRole(row.platform_role) ? row.platform_role : null,
+      id: user.id,
+      email: user.email,
+      displayName: user.display_name,
+      platformRole: isPlatformRole(user.platform_role) ? user.platform_role : null,
     };
-    req.ctx.sessionId = String(row.sid);
-    req.ctx.csrfToken = String(row.csrf_token);
+    req.ctx.sessionId = session.id;
+    req.ctx.csrfToken = session.csrf_token;
     req.ctx.authVia = via;
-    run(db, 'UPDATE sessions SET last_seen_at = ? WHERE id = ?', nowIso(), row.sid);
+    await store.touchSession(session.id, nowIso());
     next();
+    } catch (err) {
+      next(err);
+    }
   };
 }
 
@@ -106,23 +106,18 @@ export function rateLimiter(limitPerMinute: number, bucket: string) {
 }
 
 /** Persists one metadata row per request for admin troubleshooting. Bodies are never stored. */
-export function requestLog({ db, log }: Services) {
+export function requestLog({ store, log }: Services) {
   return (req: Request, res: Response, next: NextFunction) => {
     const start = process.hrtime.bigint();
     res.on('finish', () => {
       const durationMs = Number(process.hrtime.bigint() - start) / 1e6;
       const routePath = (res.locals.route as string | undefined) ?? '(unmatched)';
       const errorCode = (res.locals.errorCode as string | undefined) ?? null;
-      try {
-        run(
-          db,
-          'INSERT INTO request_log (request_id, occurred_at, method, route, path, status, duration_ms, user_id, error_code, ip) VALUES (?,?,?,?,?,?,?,?,?,?)',
-          req.ctx.requestId, nowIso(), req.method, routePath, req.path, res.statusCode, Math.round(durationMs * 100) / 100,
-          req.ctx.user?.id ?? null, errorCode, req.ctx.ip,
-        );
-      } catch (err) {
-        log.error('request_log_write_failed', { requestId: req.ctx.requestId, err: String(err) });
-      }
+      store.insertRequestLog({
+        request_id: req.ctx.requestId, occurred_at: nowIso(), method: req.method, route: routePath, path: req.path,
+        status: res.statusCode, duration_ms: Math.round(durationMs * 100) / 100,
+        user_id: req.ctx.user?.id ?? null, error_code: errorCode, ip: req.ctx.ip,
+      }).catch((err) => log.error('request_log_write_failed', { requestId: req.ctx.requestId, err: String(err) }));
       log.info('request', {
         requestId: req.ctx.requestId, method: req.method, route: routePath, status: res.statusCode,
         durationMs: Math.round(durationMs), userId: req.ctx.user?.id, errorCode,

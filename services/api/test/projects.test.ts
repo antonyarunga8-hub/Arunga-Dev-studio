@@ -2,10 +2,9 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import request from 'supertest';
 import { addOrgMember, createOrg, createProject, makeApp, signUp } from './helpers.ts';
-import { all } from '../src/db/database.ts';
 
 test('project lifecycle: create, read, update with version, archive is read-only, unarchive', async () => {
-  const { app, db } = makeApp();
+  const { app, store } = await makeApp();
   const u = await signUp(app);
   const org = await createOrg(u);
   const p = await createProject(u, org.id, 'Payments Gateway');
@@ -28,12 +27,12 @@ test('project lifecycle: create, read, update with version, archive is read-only
   const un = await u.agent.post(`/api/v1/projects/${p.id}/unarchive`).set('x-csrf-token', u.csrf);
   assert.equal(un.body.project.status, 'active');
 
-  const actions = all<{ action: string }>(db, 'SELECT action FROM audit_events WHERE project_id = ? ORDER BY occurred_at', p.id).map((r) => r.action);
+  const actions = (await store.queryAudit({ projectId: p.id, limit: 500, ascending: true })).map((r) => r.action);
   for (const a of ['project.create', 'project.update', 'project.archive', 'project.unarchive']) assert.ok(actions.includes(a), a);
 });
 
 test('duplicate project slug in the same org conflicts; same slug in another org is fine', async () => {
-  const { app } = makeApp();
+  const { app } = await makeApp();
   const u = await signUp(app);
   const o1 = await createOrg(u, 'One');
   const o2 = await createOrg(u, 'Two');
@@ -44,7 +43,7 @@ test('duplicate project slug in the same org conflicts; same slug in another org
 });
 
 test('Idempotency-Key replays the original response and rejects reuse with a different body', async () => {
-  const { app, db } = makeApp();
+  const { app, store } = await makeApp();
   const u = await signUp(app);
   const org = await createOrg(u);
   const send = (name: string) =>
@@ -55,14 +54,14 @@ test('Idempotency-Key replays the original response and rejects reuse with a dif
   assert.equal(second.status, 201);
   assert.equal(second.headers['idempotent-replayed'], 'true');
   assert.equal(second.body.project.id, first.body.project.id);
-  assert.equal(all(db, "SELECT * FROM projects WHERE name = 'Once Only'").length, 1);
+  assert.equal((await store.debugFind('projects', { name: 'Once Only' })).length, 1);
   const mismatch = await send('Different');
   assert.equal(mismatch.status, 422);
   assert.equal(mismatch.body.error.code, 'IDEMPOTENCY_MISMATCH');
 });
 
 test('invitations: token only works for the invited email, once, and notifies both sides', async () => {
-  const { app, db } = makeApp();
+  const { app, store } = await makeApp();
   const owner = await signUp(app);
   const org = await createOrg(owner);
   const invitee = await signUp(app, 'invitee@arunga.test');
@@ -71,7 +70,7 @@ test('invitations: token only works for the invited email, once, and notifies bo
   assert.equal(inv.status, 201);
   assert.equal(inv.body.delivery, 'manual');
   // The raw token is never stored.
-  assert.equal(all(db, 'SELECT * FROM invitations WHERE token_hash = ?', inv.body.acceptToken).length, 0);
+  assert.equal((await store.debugFind('invitations', { token_hash: inv.body.acceptToken })).length, 0);
 
   const pending = await invitee.agent.get('/api/v1/invitations/mine');
   assert.equal(pending.body.invitations.length, 1);
@@ -92,7 +91,7 @@ test('invitations: token only works for the invited email, once, and notifies bo
 });
 
 test('revoked invitations cannot be accepted; only owners can invite admins', async () => {
-  const { app } = makeApp();
+  const { app } = await makeApp();
   const owner = await signUp(app);
   const org = await createOrg(owner);
   const admin = await addOrgMember(app, owner, org.id, 'admin');
@@ -107,7 +106,7 @@ test('revoked invitations cannot be accepted; only owners can invite admins', as
 });
 
 test('organization audit log is visible to owners and hidden from plain members', async () => {
-  const { app } = makeApp();
+  const { app } = await makeApp();
   const owner = await signUp(app);
   const org = await createOrg(owner);
   await createProject(owner, org.id);
@@ -122,7 +121,7 @@ test('organization audit log is visible to owners and hidden from plain members'
 });
 
 test('validation errors use the standard envelope with field details', async () => {
-  const { app } = makeApp();
+  const { app } = await makeApp();
   const u = await signUp(app);
   const res = await u.agent.post('/api/v1/projects').set('x-csrf-token', u.csrf).send({ orgId: 'not-a-uuid', name: 'x' });
   assert.equal(res.status, 422);

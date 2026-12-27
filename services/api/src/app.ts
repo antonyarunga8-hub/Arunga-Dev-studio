@@ -3,7 +3,7 @@ import { existsSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import helmet from 'helmet';
 import type { Config } from './config.ts';
-import type { Db } from './db/database.ts';
+import type { Store } from './store/types.ts';
 import type { Services } from './lib/context.ts';
 import { createLogger } from './lib/logger.ts';
 import { AppError } from './lib/errors.ts';
@@ -16,11 +16,11 @@ import { projectsRouter } from './modules/projects.ts';
 import { adminRouter } from './modules/admin.ts';
 import { buildOpenApi } from './openapi.ts';
 
-export function createApp(db: Db, config: Config) {
-  const services: Services = { db, config, log: createLogger(config.logLevel) };
+export function createApp(store: Store, config: Config) {
+  const services: Services = { store, config, log: createLogger(config.logLevel) };
   const app = express();
   app.disable('x-powered-by');
-  app.set('trust proxy', config.env === 'production' ? 1 : false);
+  app.set('trust proxy', config.trustProxy > 0 ? config.trustProxy : false);
 
   const routers = [authRouter, usersRouter, organizationsRouter, projectsRouter, adminRouter].map((f) => f(services));
   const authLimitedPaths = REGISTRY.filter((r) => r.rateLimit === 'auth' && !r.path.includes(':')).map((r) => r.path);

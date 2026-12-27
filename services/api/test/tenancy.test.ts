@@ -1,10 +1,9 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { addOrgMember, createOrg, createProject, makeApp, signUp } from './helpers.ts';
-import { all } from '../src/db/database.ts';
 
 test('a user cannot see or modify another organization or its projects (404, not 403)', async () => {
-  const { app, db } = makeApp();
+  const { app, store } = await makeApp();
   const alice = await signUp(app);
   const bob = await signUp(app);
   const aliceOrg = await createOrg(alice, 'Alice Co');
@@ -28,11 +27,11 @@ test('a user cannot see or modify another organization or its projects (404, not
   const mine = await bob.agent.get('/api/v1/organizations');
   assert.equal(mine.body.organizations.length, 0);
   // Nothing was changed.
-  assert.equal(all(db, "SELECT * FROM projects WHERE name IN ('Hijack','Injected')").length, 0);
+  assert.equal((await store.debugFind('projects', { name: 'Hijack' })).length + (await store.debugFind('projects', { name: 'Injected' })).length, 0);
 });
 
 test('org member without a project role cannot see the project; stakeholder can read but not edit', async () => {
-  const { app, db } = makeApp();
+  const { app, store } = await makeApp();
   const owner = await signUp(app);
   const org = await createOrg(owner);
   const project = await createProject(owner, org.id);
@@ -49,12 +48,12 @@ test('org member without a project role cannot see the project; stakeholder can 
   const edit = await member.agent.patch(`/api/v1/projects/${project.id}`).set('x-csrf-token', member.csrf).send({ name: 'Nope', version: 1 });
   assert.equal(edit.status, 403);
   assert.equal(edit.body.error.details.permission, 'project.update');
-  const denials = all(db, "SELECT * FROM audit_events WHERE action = 'authz.denied' AND actor_user_id = ?", member.id);
+  const denials = await store.debugFind('audit_events', { action: 'authz.denied', actor_user_id: member.id });
   assert.equal(denials.length, 1);
 });
 
 test('developer can write code but cannot approve deployments or manage members', async () => {
-  const { app } = makeApp();
+  const { app } = await makeApp();
   const owner = await signUp(app);
   const org = await createOrg(owner);
   const project = await createProject(owner, org.id);
@@ -67,7 +66,7 @@ test('developer can write code but cannot approve deployments or manage members'
 });
 
 test('cannot add a user from outside the organization directly to a project', async () => {
-  const { app } = makeApp();
+  const { app } = await makeApp();
   const owner = await signUp(app);
   const outsider = await signUp(app);
   const org = await createOrg(owner);
@@ -77,7 +76,7 @@ test('cannot add a user from outside the organization directly to a project', as
 });
 
 test('removing an org member also removes their project access', async () => {
-  const { app } = makeApp();
+  const { app } = await makeApp();
   const owner = await signUp(app);
   const org = await createOrg(owner);
   const project = await createProject(owner, org.id);
@@ -89,7 +88,7 @@ test('removing an org member also removes their project access', async () => {
 });
 
 test('the last owner cannot be demoted or removed', async () => {
-  const { app } = makeApp();
+  const { app } = await makeApp();
   const owner = await signUp(app);
   const org = await createOrg(owner);
   const demote = await owner.agent.patch(`/api/v1/organizations/${org.id}/members/${owner.id}`).set('x-csrf-token', owner.csrf).send({ role: 'member' });
@@ -99,7 +98,7 @@ test('the last owner cannot be demoted or removed', async () => {
 });
 
 test('an org admin cannot promote anyone to owner', async () => {
-  const { app } = makeApp();
+  const { app } = await makeApp();
   const owner = await signUp(app);
   const org = await createOrg(owner);
   const admin = await addOrgMember(app, owner, org.id, 'admin');

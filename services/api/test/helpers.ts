@@ -1,14 +1,105 @@
-// Test helpers. Every test app uses a real (in-memory) SQLite database and the
-// real middleware stack — no mocked services.
+// Test helpers. Every test app uses a real database and the real middleware
+// stack — no mocked services. The store is chosen by TEST_DB_DRIVER:
+//   sqlite  (default) — a fresh in-memory SQLite database per app
+//   mongodb           — a fresh database per app on a local MongoDB replica set
+//                       (mongodb-memory-server), or on TEST_MONGODB_URI if set.
+import { after } from 'node:test';
 import request from 'supertest';
 import type { Agent } from 'supertest';
+import { MongoClient } from 'mongodb';
 import { loadConfig } from '../src/config.ts';
 import type { Config } from '../src/config.ts';
-import { openDatabase } from '../src/db/database.ts';
 import { createApp } from '../src/app.ts';
+import { SqliteStore } from '../src/store/sqlite.ts';
+import { MongoStore } from '../src/store/mongo.ts';
+import type { Store } from '../src/store/types.ts';
+import { newId } from '../src/lib/crypto.ts';
 
-export function makeApp(overrides: Partial<Config> = {}) {
-  const db = openDatabase(':memory:');
+export const TEST_DRIVER = (process.env.TEST_DB_DRIVER ?? 'sqlite') as 'sqlite' | 'mongodb';
+
+// With TEST_MONGODB_URI (e.g. a dedicated test database on a real cluster) all
+// apps share one database, TEST_MONGODB_DB, which must end in "_test" and is
+// emptied before each app. Otherwise a local replica set is started and each
+// app gets its own throwaway database.
+const EXTERNAL_URI = process.env.TEST_MONGODB_URI;
+const EXTERNAL_DB = process.env.TEST_MONGODB_DB ?? 'arunga_dev_studio_test';
+if (EXTERNAL_URI && !EXTERNAL_DB.endsWith('_test')) throw new Error('TEST_MONGODB_DB must end in "_test"');
+
+let mongo: Promise<{ client: MongoClient; stop: () => Promise<void> }> | null = null;
+const createdDbs: string[] = [];
+
+async function mongoClient() {
+  mongo ??= (async () => {
+    let uri = EXTERNAL_URI;
+    let stopServer = async () => {};
+    if (!uri) {
+      const { MongoMemoryReplSet } = await import('mongodb-memory-server');
+      const rs = await MongoMemoryReplSet.create({ replSet: { count: 1, storageEngine: 'wiredTiger' } });
+      uri = rs.getUri();
+      stopServer = async () => { await rs.stop(); };
+    }
+    const client = await new MongoClient(uri, { appName: 'arunga-dev-studio-tests' }).connect();
+    if (EXTERNAL_URI) await assertTestUserIsScoped(client);
+    return {
+      client,
+      stop: async () => {
+        // Remove only what these tests created.
+        if (EXTERNAL_URI) await emptyDb(client, EXTERNAL_DB);
+        for (const name of createdDbs) await client.db(name).dropDatabase().catch(() => {});
+        await client.close();
+        await stopServer();
+      },
+    };
+  })();
+  return (await mongo).client;
+}
+
+/**
+ * Safety guard for shared clusters: the test user must NOT be able to read the
+ * production database. If it can (e.g. it was created with atlasAdmin), abort
+ * before any test writes or cleans up anything.
+ */
+async function assertTestUserIsScoped(client: MongoClient) {
+  const prod = process.env.PRODUCTION_DB_NAME ?? 'arunga_dev_studio';
+  try {
+    await client.db(prod).listCollections({}, { nameOnly: true }).toArray();
+  } catch (err) {
+    if ((err as { code?: number }).code === 13) return; // Unauthorized: correctly scoped
+    throw err;
+  }
+  await client.close();
+  throw new Error(`Refusing to run: the test database user can read "${prod}". Give it readWrite on ${EXTERNAL_DB} only.`);
+}
+
+async function emptyDb(client: MongoClient, name: string) {
+  const db = client.db(name);
+  for (const c of await db.listCollections({}, { nameOnly: true }).toArray()) await db.collection(c.name).drop().catch(() => {});
+}
+
+after(async () => {
+  if (mongo) await (await mongo).stop();
+});
+
+export async function makeStore(): Promise<Store> {
+  if (TEST_DRIVER === 'mongodb') {
+    const client = await mongoClient();
+    let name = EXTERNAL_DB;
+    if (EXTERNAL_URI) await emptyDb(client, name);
+    else {
+      name = `ads_test_${newId().replace(/-/g, '').slice(0, 24)}`;
+      createdDbs.push(name);
+    }
+    const store = new MongoStore(client, name);
+    await store.init();
+    return store;
+  }
+  const store = new SqliteStore(':memory:');
+  await store.init();
+  return store;
+}
+
+export async function makeApp(overrides: Partial<Config> = {}) {
+  const store = await makeStore();
   const config = loadConfig({
     env: 'test',
     logLevel: 'silent',
@@ -16,8 +107,8 @@ export function makeApp(overrides: Partial<Config> = {}) {
     platformAdminEmails: ['admin@arunga.test'],
     ...overrides,
   });
-  const { app } = createApp(db, config);
-  return { app, db, config };
+  const { app } = createApp(store, config);
+  return { app, store, config };
 }
 
 export interface TestUser {
