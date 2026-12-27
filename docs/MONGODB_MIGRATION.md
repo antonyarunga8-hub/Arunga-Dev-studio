@@ -1,6 +1,6 @@
 # SQLite → MongoDB migration (owner decision: Option C, 2026-12-23)
 
-Status: data layer **IMPLEMENTED**. SQLite suite **VERIFIED** (47 passed, 3 MongoDB-only tests skipped, 2026-12-27). MongoDB suite: pending a reachable MongoDB server (see "Verification").
+Status: data layer **IMPLEMENTED**. SQLite suite **VERIFIED** (52 passed, 3 MongoDB-only tests skipped, 2026-12-27). MongoDB suite: pending a reachable MongoDB server (see "Verification").
 
 ## Design
 
@@ -49,10 +49,13 @@ Every collection is created with a `$jsonSchema` validator (`validationLevel: st
 
 ## Data migration tool
 
-`node scripts/migrate-sqlite-to-mongo.ts <sqlite-file> [--dry-run] [--keep-platform-roles]` reads `MONGODB_URI` and `MONGODB_DB_NAME` from the environment and never prints them. It:
+`node scripts/migrate-sqlite-to-mongo.ts <sqlite-file> [--dry-run] [--resume] [--keep-platform-roles]` reads `MONGODB_URI` and `MONGODB_DB_NAME` from the environment and never prints them. It:
 
 - opens the SQLite file **read-only** (the file's checksum is verified unchanged in tests);
-- refuses to write into a database that already has documents (no overwrite);
+- checks every table before the first write, and refuses a database that already has documents (no overwrite);
+- with `--dry-run`, stops after those checks and writes nothing, not even empty collections. It reports what would be copied, not a verified copy;
+- with `--resume`, finishes an interrupted run using the same file and options. It adds only missing documents, and refuses if any document already present differs from the source;
+- never deletes or overwrites anything in the target;
 - copies all 11 tables in batches, then verifies each one by row count and a full content comparison;
 - **clears platform roles by default**, because production grants them only through the audited `grant-role` script.
 
@@ -63,8 +66,9 @@ Every collection is created with a `$jsonSchema` validator (`validationLevel: st
 | Check | Result |
 |---|---|
 | Type-check | clean |
-| API suite on SQLite (`npm test -w @arunga/api`) | 47 passed, 3 skipped (MongoDB-only tests), 2026-12-27 |
+| API suite on SQLite (`npm test -w @arunga/api`) | 52 passed, 3 skipped (MongoDB-only tests), 2026-12-27 |
 | API suite on MongoDB (`TEST_DB_DRIVER=mongodb`) | pending: the local in-memory replica set needs a 600 MB server download, which was too slow on this connection. Will run against a dedicated `arunga_dev_studio_test` database with its own user on the Atlas cluster |
+| Migration rules: dry run, refusal, resume (`test/migration-safety.test.ts`) | passed with an in-memory SQLite stand-in as the target; pending on MongoDB |
 | Migration test (`test/migration.test.ts`) | pending (MongoDB-only) |
 
 To run the MongoDB suite locally, set `TEST_DB_DRIVER=mongodb` and either let `mongodb-memory-server` download MongoDB, or point `TEST_MONGODB_URI` at a server. The test database name must end in `_test`, and it is emptied before each test.
