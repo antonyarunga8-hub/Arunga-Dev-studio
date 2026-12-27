@@ -21,10 +21,10 @@ User credentials; session tokens; organization/project data and membership; audi
 | 7 | Repudiation | Actions without trace | Append-only audit for every mutation and every denial, with request ID | projects/tenancy tests | Hash-chained audit, off-host copy |
 | 8 | Info disclosure | Cross-tenant access / enumeration | Resource-level checks; 404 for invisible resources | tenancy.test.ts | Re-run on every new route (test pattern established) |
 | 9 | Info disclosure | Secrets in logs/audit | Key-based redaction in logger and audit metadata; no bodies in request log | auth/admin tests | Pattern-based secret scanning of values |
-| 10 | Info disclosure | Token leakage from DB | Session and invitation tokens stored as SHA-256 hashes | auth/projects tests | — |
+| 10 | Info disclosure | Token leakage from DB | Session and invitation tokens stored as SHA-256 hashes; invitation tokens left out of idempotency records | auth/projects/concurrency tests | — |
 | 11 | DoS | Large bodies, request floods | 100 kB JSON limit; general rate limit | — | Upstream proxy limits in hosting |
-| 12 | Elevation | Privilege escalation via role edits | Only owners grant/revoke owner; last-owner protection; admins cannot invite admins | tenancy/projects tests | — |
-| 13 | Elevation | Invitation hijack | Token bound to invited email; single use; expiry; revocable | projects.test.ts | — |
+| 12 | Elevation | Privilege escalation via role edits | Only owners grant/revoke owner; last-owner protection, checked atomically with the change; admins cannot invite admins | tenancy/projects/concurrency tests | — |
+| 13 | Elevation | Invitation hijack | Token bound to invited email; single use; expiry; revocable; status rechecked atomically on accept | projects/concurrency tests | — |
 | 14 | Elevation | Code.write → deploy | Permission model separates them | permissions.test.ts | Enforce on deploy routes when built |
 
 ## Mandatory controls for future subsystems (not yet built)

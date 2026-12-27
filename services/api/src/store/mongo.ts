@@ -10,7 +10,7 @@ import { MongoClient, MongoServerError } from 'mongodb';
 import type { ClientSession, Collection, Db, Document, Filter, IndexDescription } from 'mongodb';
 import { DuplicateKeyError, TABLES } from './types.ts';
 import type {
-  AuditFilter, AuditRow, IdempotencyRow, InvitationRow, MemberView, NotificationRow, OrgRow, ProjectRow,
+  AuditFilter, AuditRow, IdempotencyRow, InvitationRow, MembershipChange, MemberView, NotificationRow, OrgRow, ProjectRow,
   RequestLogFilter, RequestLogRow, Row, SessionRow, Store, TableName, UserRow,
 } from './types.ts';
 
@@ -130,7 +130,7 @@ type Doc = { _id?: any; [key: string]: any };
 
 function toRow<T>(d: Doc | null, hasId: boolean): T | null {
   if (!d) return null;
-  const { _id, ...rest } = d;
+  const { _id, _lock, ...rest } = d; // _lock is internal (see changeMembership)
   return (hasId ? { id: _id, ...rest } : rest) as T;
 }
 function toDoc(table: TableName, r: Row): Doc {
@@ -229,6 +229,29 @@ export class MongoStore implements Store {
     return new Map(users.map((u) => [u.id, u]));
   }
 
+  /**
+   * Runs `apply` in one transaction with the expected-role and last-owner checks.
+   * Two owners leaving at once update different membership documents, which
+   * snapshot isolation alone would let through. Both therefore also write to the
+   * parent document, so one conflicts, retries and sees the other's change.
+   */
+  private changeMembership(
+    scope: { parent: 'organizations'; table: 'org_members'; key: 'org_id' } | { parent: 'projects'; table: 'project_members'; key: 'project_id' },
+    scopeId: string, userId: string, expectedRole: string, nextRole: string | null,
+    apply: (member: Filter<Doc>, session: ClientSession) => Promise<unknown>,
+  ): Promise<MembershipChange> {
+    const losesOwner = expectedRole === 'owner' && nextRole !== 'owner';
+    return this.withTx<MembershipChange>(async (session) => {
+      if (losesOwner) await this.c(scope.parent).updateOne({ _id: scopeId }, { $inc: { _lock: 1 } }, { session });
+      const member: Filter<Doc> = { [scope.key]: scopeId, user_id: userId };
+      const current = await this.c(scope.table).findOne(member, { session });
+      if (current?.role !== expectedRole) return 'stale';
+      if (losesOwner && (await this.c(scope.table).countDocuments({ [scope.key]: scopeId, role: 'owner' }, { session })) <= 1) return 'last_owner';
+      await apply(member, session);
+      return 'ok';
+    });
+  }
+
   // ---- users
   getUserById(id: string) { return this.findOne<UserRow>('users', { _id: id }); }
   getUserByEmail(email: string) { return this.findOne<UserRow>('users', { email: email.toLowerCase() }); }
@@ -299,15 +322,17 @@ export class MongoStore implements Store {
       .sort((a, b) => (a.display_name < b.display_name ? -1 : a.display_name > b.display_name ? 1 : 0));
   }
   listOrgMembers(orgId: string) { return this.members('org_members', { org_id: orgId }); }
-  async setOrgMemberRole(orgId: string, userId: string, role: string) { await this.c('org_members').updateOne({ org_id: orgId, user_id: userId }, { $set: { role } }); }
-  removeOrgMember(orgId: string, userId: string) {
-    return this.withTx(async (session) => {
+  setOrgMemberRole(orgId: string, userId: string, expectedRole: string, role: string) {
+    return this.changeMembership({ parent: 'organizations', table: 'org_members', key: 'org_id' }, orgId, userId, expectedRole, role,
+      (member, session) => this.c('org_members').updateOne(member, { $set: { role } }, { session }));
+  }
+  removeOrgMember(orgId: string, userId: string, expectedRole: string) {
+    return this.changeMembership({ parent: 'organizations', table: 'org_members', key: 'org_id' }, orgId, userId, expectedRole, null, async (member, session) => {
       const projectIds = (await this.c('projects').find({ org_id: orgId }, { session, projection: { _id: 1 } }).toArray()).map((p) => p._id);
       await this.c('project_members').deleteMany({ user_id: userId, project_id: { $in: projectIds } }, { session });
-      await this.c('org_members').deleteOne({ org_id: orgId, user_id: userId }, { session });
+      await this.c('org_members').deleteOne(member, { session });
     });
   }
-  countOrgOwners(orgId: string) { return this.c('org_members').countDocuments({ org_id: orgId, role: 'owner' }); }
   async isEmailOrgMember(orgId: string, email: string) {
     const u = await this.getUserByEmail(email);
     return !!u && !!(await this.getOrgRole(orgId, u.id));
@@ -331,6 +356,13 @@ export class MongoStore implements Store {
   }
   acceptInvitation(inv: InvitationRow, userId: string, now: string) {
     return this.withTx(async (session) => {
+      // Claim it first: a concurrent accept or revoke writes the same document and conflicts.
+      const claimed = await this.c('invitations').updateOne(
+        { _id: inv.id, status: 'pending', expires_at: { $gt: now } },
+        { $set: { status: 'accepted', accepted_by: userId, accepted_at: now } },
+        { session },
+      );
+      if (claimed.matchedCount === 0) return false;
       await this.c('org_members').updateOne(
         { org_id: inv.org_id, user_id: userId },
         { $setOnInsert: { org_id: inv.org_id, user_id: userId, role: inv.org_role, created_at: now } },
@@ -343,7 +375,7 @@ export class MongoStore implements Store {
           { upsert: true, session },
         );
       }
-      await this.c('invitations').updateOne({ _id: inv.id }, { $set: { status: 'accepted', accepted_by: userId, accepted_at: now } }, { session });
+      return true;
     });
   }
 
@@ -378,11 +410,14 @@ export class MongoStore implements Store {
   addProjectMember(projectId: string, userId: string, role: string, now: string) {
     return this.ins('project_members', { project_id: projectId, user_id: userId, role, created_at: now });
   }
-  async setProjectMemberRole(projectId: string, userId: string, role: string) {
-    await this.c('project_members').updateOne({ project_id: projectId, user_id: userId }, { $set: { role } });
+  setProjectMemberRole(projectId: string, userId: string, expectedRole: string, role: string) {
+    return this.changeMembership({ parent: 'projects', table: 'project_members', key: 'project_id' }, projectId, userId, expectedRole, role,
+      (member, session) => this.c('project_members').updateOne(member, { $set: { role } }, { session }));
   }
-  async removeProjectMember(projectId: string, userId: string) { await this.c('project_members').deleteOne({ project_id: projectId, user_id: userId }); }
-  countProjectOwners(projectId: string) { return this.c('project_members').countDocuments({ project_id: projectId, role: 'owner' }); }
+  removeProjectMember(projectId: string, userId: string, expectedRole: string) {
+    return this.changeMembership({ parent: 'projects', table: 'project_members', key: 'project_id' }, projectId, userId, expectedRole, null,
+      (member, session) => this.c('project_members').deleteOne(member, { session }));
+  }
 
   // ---- audit
   insertAudit(e: AuditRow) { return this.ins('audit_events', { ...e }); }

@@ -4,7 +4,7 @@ import { PROJECT_ROLES } from '@arunga/permissions';
 import { DuplicateKeyError } from '../store/types.ts';
 import type { Services } from '../lib/context.ts';
 import { newId, nowIso } from '../lib/crypto.ts';
-import { AppError, conflict, forbidden, invalid, notFound } from '../lib/errors.ts';
+import { AppError, assertMembershipChanged, conflict, forbidden, invalid, notFound } from '../lib/errors.ts';
 import { route } from '../lib/route.ts';
 import { SLUG_RE, slugify } from '../lib/slug.ts';
 import { orgRoleOf, projectAccess, requireOrg, requireProject } from './access.ts';
@@ -151,8 +151,7 @@ export function projectsRouter(s: Services): Router {
       if (!curRole) throw notFound('Project member');
       const callerIsOwner = a.projectRole === 'owner' || a.orgRole === 'owner';
       if ((body.role === 'owner' || curRole === 'owner') && !callerIsOwner) throw forbidden('project.owner');
-      if (curRole === 'owner' && body.role !== 'owner') await assertNotLastProjectOwner(a.project.id);
-      await db.setProjectMemberRole(a.project.id, targetId, body.role);
+      assertMembershipChanged(await db.setProjectMemberRole(a.project.id, targetId, curRole, body.role), 'A project');
       await audit(db, req, { action: 'project.member.role_change', orgId: a.project.org_id, projectId: a.project.id, targetType: 'user', targetId, metadata: { from: curRole, to: body.role } });
       res.json({ userId: targetId, role: body.role });
     },
@@ -168,19 +167,12 @@ export function projectsRouter(s: Services): Router {
       const a = isSelf ? await projectAccess(db, req, projectId) : await requireProject(db, req, projectId, 'project.member.manage');
       const curRole = await db.getProjectRole(projectId, targetId);
       if (!curRole) throw notFound('Project member');
-      if (curRole === 'owner') {
-        if (!isSelf && a.projectRole !== 'owner' && a.orgRole !== 'owner') throw forbidden('project.owner');
-        await assertNotLastProjectOwner(projectId);
-      }
-      await db.removeProjectMember(projectId, targetId);
+      if (curRole === 'owner' && !isSelf && a.projectRole !== 'owner' && a.orgRole !== 'owner') throw forbidden('project.owner');
+      assertMembershipChanged(await db.removeProjectMember(projectId, targetId, curRole), 'A project');
       await audit(db, req, { action: 'project.member.remove', orgId: a.project.org_id, projectId, targetType: 'user', targetId, metadata: { self: isSelf } });
       res.status(204).end();
     },
   });
-
-  async function assertNotLastProjectOwner(projectId: string) {
-    if ((await db.countProjectOwners(projectId)) <= 1) throw conflict('A project must keep at least one owner');
-  }
 
   return r;
 }

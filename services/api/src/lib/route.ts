@@ -18,6 +18,8 @@ export interface RouteDef<B extends z.ZodType, Q extends z.ZodType> {
   query?: Q;
   /** Accepts an Idempotency-Key header and replays the first response. */
   idempotent?: boolean;
+  /** Top-level response fields (one-time secrets) left out of the stored replay. */
+  idempotentOmit?: string[];
   /** Audit actions this route can emit. */
   audit?: string[];
   rateLimit?: 'auth' | 'general';
@@ -98,11 +100,15 @@ export function route<B extends z.ZodType = z.ZodUnknown, Q extends z.ZodType = 
       const origJson = res.json.bind(res);
       let pendingIdem: Promise<void> | null = null;
       res.on('finish', () => { pendingIdem?.catch(() => { /* replay record is best-effort */ }); });
+      const omit = new Set(def.idempotentOmit);
+      const storable = (payload: unknown) => (omit.size && payload && typeof payload === 'object'
+        ? Object.fromEntries(Object.entries(payload).filter(([k]) => !omit.has(k)))
+        : payload);
       res.json = (payload: unknown) => {
         if (res.statusCode < 500) {
           pendingIdem = store.putIdempotency({
             user_id: ctx.user!.id, idem_key: idemKey, method: req.method, path: req.path, request_hash: reqHash,
-            status: res.statusCode, response_json: JSON.stringify(payload), created_at: nowIso(),
+            status: res.statusCode, response_json: JSON.stringify(storable(payload)), created_at: nowIso(),
           });
         }
         return origJson(payload);

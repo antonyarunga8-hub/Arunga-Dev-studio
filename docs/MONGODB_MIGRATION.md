@@ -1,6 +1,6 @@
 # SQLite → MongoDB migration (owner decision: Option C, 2026-12-23)
 
-Status: data layer **IMPLEMENTED**. SQLite suite **VERIFIED** (36/36). MongoDB suite: pending a reachable MongoDB server (see "Verification").
+Status: data layer **IMPLEMENTED**. SQLite suite **VERIFIED** (47 passed, 3 MongoDB-only tests skipped, 2026-12-27). MongoDB suite: pending a reachable MongoDB server (see "Verification").
 
 ## Design
 
@@ -41,8 +41,8 @@ Every collection is created with a `$jsonSchema` validator (`validationLevel: st
 | Session lookup (session JOIN user) | one query | two point reads by unique index |
 | Member lists, audit actor email, request-log user email | JOIN | `$in` lookup on users by `_id` |
 | Create org + owner membership; create project + owner | transaction | multi-document transaction (M0 is a 3-node replica set) |
-| Remove org member (and their project memberships) | transaction | transaction |
-| Accept invitation (no role changes for existing members) | `INSERT OR IGNORE` | `upsert` with `$setOnInsert` inside a transaction |
+| Change or remove a member (expected role + last-owner rule; org removal also drops project memberships) | transaction | transaction; when an owner is lost it also increments `_lock` on the organization or project, so concurrent changes conflict and retry. `_lock` is internal and never returned |
+| Accept invitation (only while pending and unexpired; no role changes for existing members) | conditional `UPDATE`, then `INSERT OR IGNORE`, in a transaction | conditional update, then `upsert` with `$setOnInsert`, in a transaction |
 | Change password + revoke other sessions | transaction | transaction |
 | Optimistic concurrency (`version`) | `UPDATE … WHERE version = ?` | `updateOne({_id, version})` + `$inc` |
 | Idempotency replay record | `INSERT OR IGNORE` | insert, ignore duplicate key |
@@ -63,7 +63,7 @@ Every collection is created with a `$jsonSchema` validator (`validationLevel: st
 | Check | Result |
 |---|---|
 | Type-check | clean |
-| API suite on SQLite (`npm test -w @arunga/api`) | 36 passed, 2 skipped (MongoDB-only tests) |
+| API suite on SQLite (`npm test -w @arunga/api`) | 47 passed, 3 skipped (MongoDB-only tests), 2026-12-27 |
 | API suite on MongoDB (`TEST_DB_DRIVER=mongodb`) | pending: the local in-memory replica set needs a 600 MB server download, which was too slow on this connection. Will run against a dedicated `arunga_dev_studio_test` database with its own user on the Atlas cluster |
 | Migration test (`test/migration.test.ts`) | pending (MongoDB-only) |
 

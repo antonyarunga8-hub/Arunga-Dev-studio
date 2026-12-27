@@ -4,7 +4,7 @@ import { ORG_ROLES, PROJECT_ROLES } from '@arunga/permissions';
 import { DuplicateKeyError } from '../store/types.ts';
 import type { Services } from '../lib/context.ts';
 import { newId, newToken, nowIso, sha256 } from '../lib/crypto.ts';
-import { AppError, conflict, forbidden, invalid, notFound } from '../lib/errors.ts';
+import { AppError, assertMembershipChanged, conflict, forbidden, invalid, notFound } from '../lib/errors.ts';
 import { route } from '../lib/route.ts';
 import { SLUG_RE, slugify } from '../lib/slug.ts';
 import { requireOrg, requireProject } from './access.ts';
@@ -115,8 +115,7 @@ export function organizationsRouter(s: Services): Router {
       const targetRole = await db.getOrgRole(a.org.id, targetId);
       if (!targetRole) throw notFound('Member');
       if ((body.role === 'owner' || targetRole === 'owner') && a.role !== 'owner') throw forbidden('org.owner');
-      if (targetRole === 'owner' && body.role !== 'owner') await assertNotLastOwner(a.org.id);
-      await db.setOrgMemberRole(a.org.id, targetId, body.role);
+      assertMembershipChanged(await db.setOrgMemberRole(a.org.id, targetId, targetRole, body.role), 'An organization');
       await audit(db, req, { action: 'org.member.role_change', orgId: a.org.id, targetType: 'user', targetId, metadata: { from: targetRole, to: body.role } });
       await notify(db, targetId, { kind: 'org.role_changed', title: `Your role in ${a.org.name} is now ${body.role}`, orgId: a.org.id });
       res.json({ userId: targetId, role: body.role });
@@ -133,24 +132,17 @@ export function organizationsRouter(s: Services): Router {
       const a = await requireOrg(db, req, orgId, isSelf ? 'org.read' : 'org.member.manage');
       const targetRole = await db.getOrgRole(orgId, targetId);
       if (!targetRole) throw notFound('Member');
-      if (targetRole === 'owner') {
-        if (!isSelf && a.role !== 'owner') throw forbidden('org.owner');
-        await assertNotLastOwner(orgId);
-      }
-      await db.removeOrgMember(orgId, targetId);
+      if (targetRole === 'owner' && !isSelf && a.role !== 'owner') throw forbidden('org.owner');
+      assertMembershipChanged(await db.removeOrgMember(orgId, targetId, targetRole), 'An organization');
       await audit(db, req, { action: 'org.member.remove', orgId, targetType: 'user', targetId, metadata: { self: isSelf } });
       res.status(204).end();
     },
   });
 
-  async function assertNotLastOwner(orgId: string) {
-    if ((await db.countOrgOwners(orgId)) <= 1) throw conflict('An organization must keep at least one owner');
-  }
-
   // ---- Invitations ---------------------------------------------------------
 
   route(r, P, db, {
-    method: 'post', path: '/organizations/:orgId/invitations', tag: 'Invitations', auth: 'session', permission: 'org.invite', idempotent: true,
+    method: 'post', path: '/organizations/:orgId/invitations', tag: 'Invitations', auth: 'session', permission: 'org.invite', idempotent: true, idempotentOmit: ['acceptToken'],
     summary: 'Invite someone by email. Returns a one-time accept token (no email provider is configured).',
     audit: ['invitation.create'],
     body: z.object({
@@ -242,7 +234,7 @@ export function organizationsRouter(s: Services): Router {
       }
       // Adds only memberships that do not exist yet: an invitation never changes an
       // existing org or project role (prevents an owner being silently downgraded).
-      await db.acceptInvitation(inv, me.id, nowIso());
+      if (!(await db.acceptInvitation(inv, me.id, nowIso()))) throw notFound('Valid invitation');
       await audit(db, req, { action: 'invitation.accept', orgId: inv.org_id, projectId: inv.project_id, targetType: 'invitation', targetId: inv.id });
       await notify(db, inv.invited_by, { kind: 'invitation.accepted', title: `${me.displayName} accepted your invitation`, orgId: inv.org_id, projectId: inv.project_id });
       res.json({ orgId: inv.org_id, projectId: inv.project_id });

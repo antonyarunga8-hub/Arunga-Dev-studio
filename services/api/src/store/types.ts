@@ -53,6 +53,13 @@ export interface RequestLogFilter {
 /** Thrown by stores when a unique constraint is violated (mapped to HTTP 409). */
 export class DuplicateKeyError extends Error {}
 
+/**
+ * Result of changing or removing a membership. Nothing is written unless 'ok'.
+ * - 'stale': the member no longer has the role the caller authorised against.
+ * - 'last_owner': the change would leave the organization or project without an owner.
+ */
+export type MembershipChange = 'ok' | 'stale' | 'last_owner';
+
 export interface Store {
   readonly driver: 'sqlite' | 'mongodb';
   init(): Promise<void>;
@@ -84,10 +91,10 @@ export interface Store {
   updateOrgName(id: string, name: string, expectedVersion: number, now: string): Promise<boolean>;
   getOrgRole(orgId: string, userId: string): Promise<string | null>;
   listOrgMembers(orgId: string): Promise<MemberView[]>;
-  setOrgMemberRole(orgId: string, userId: string, role: string): Promise<void>;
-  /** Removes the org membership and every project membership in that org, atomically. */
-  removeOrgMember(orgId: string, userId: string): Promise<void>;
-  countOrgOwners(orgId: string): Promise<number>;
+  /** Checks the expected role and the last-owner rule atomically with the change. */
+  setOrgMemberRole(orgId: string, userId: string, expectedRole: string, role: string): Promise<MembershipChange>;
+  /** As setOrgMemberRole; also removes every project membership in that org. */
+  removeOrgMember(orgId: string, userId: string, expectedRole: string): Promise<MembershipChange>;
   isEmailOrgMember(orgId: string, email: string): Promise<boolean>;
 
   // invitations
@@ -98,8 +105,11 @@ export interface Store {
   listOrgInvitations(orgId: string): Promise<InvitationRow[]>;
   revokePendingInvitation(id: string, orgId: string): Promise<boolean>;
   listPendingInvitationsForEmail(email: string, now: string): Promise<(InvitationRow & { org_name: string })[]>;
-  /** Adds memberships that do not exist yet (never changes existing roles) and marks accepted, atomically. */
-  acceptInvitation(inv: InvitationRow, userId: string, now: string): Promise<void>;
+  /**
+   * Adds memberships that do not exist yet (never changes existing roles) and marks accepted, atomically.
+   * Returns false, changing nothing, if the invitation is no longer pending or has expired.
+   */
+  acceptInvitation(inv: InvitationRow, userId: string, now: string): Promise<boolean>;
 
   // projects
   listProjectsForUser(orgId: string, userId: string, orgWide: boolean, status: 'active' | 'archived' | 'all'): Promise<(ProjectRow & { my_role: string | null })[]>;
@@ -111,9 +121,9 @@ export interface Store {
   getProjectRole(projectId: string, userId: string): Promise<string | null>;
   listProjectMembers(projectId: string): Promise<MemberView[]>;
   addProjectMember(projectId: string, userId: string, role: string, now: string): Promise<void>;
-  setProjectMemberRole(projectId: string, userId: string, role: string): Promise<void>;
-  removeProjectMember(projectId: string, userId: string): Promise<void>;
-  countProjectOwners(projectId: string): Promise<number>;
+  /** Checks the expected role and the last-owner rule atomically with the change. */
+  setProjectMemberRole(projectId: string, userId: string, expectedRole: string, role: string): Promise<MembershipChange>;
+  removeProjectMember(projectId: string, userId: string, expectedRole: string): Promise<MembershipChange>;
 
   // audit
   insertAudit(e: AuditRow): Promise<void>;

@@ -5,7 +5,7 @@ import { all, one, openDatabase, run, tx } from '../db/database.ts';
 import type { Db } from '../db/database.ts';
 import { DuplicateKeyError, TABLES } from './types.ts';
 import type {
-  AuditFilter, AuditRow, IdempotencyRow, InvitationRow, MemberView, NotificationRow, OrgRow, ProjectRow,
+  AuditFilter, AuditRow, IdempotencyRow, InvitationRow, MembershipChange, MemberView, NotificationRow, OrgRow, ProjectRow,
   RequestLogFilter, RequestLogRow, Row, SessionRow, Store, TableName, UserRow,
 } from './types.ts';
 
@@ -34,6 +34,23 @@ export class SqliteStore implements Store {
   async close() { this.db.close(); }
   ping() {
     return wrap(() => ({ schemaVersion: Number(one<{ v: number }>(this.db, 'SELECT MAX(id) AS v FROM schema_migrations')?.v ?? 0) }));
+  }
+
+  /** Runs `apply` in one transaction with the expected-role and last-owner checks. */
+  private changeMembership(
+    scope: { table: 'org_members'; key: 'org_id' } | { table: 'project_members'; key: 'project_id' },
+    scopeId: string, userId: string, expectedRole: string, nextRole: string | null, apply: () => void,
+  ): Promise<MembershipChange> {
+    return wrap(() => tx(this.db, () => {
+      const current = one<{ role: string }>(this.db, `SELECT role FROM ${scope.table} WHERE ${scope.key} = ? AND user_id = ?`, scopeId, userId);
+      if (current?.role !== expectedRole) return 'stale';
+      if (expectedRole === 'owner' && nextRole !== 'owner') {
+        const owners = Number(one<{ c: number }>(this.db, `SELECT COUNT(*) AS c FROM ${scope.table} WHERE ${scope.key} = ? AND role = 'owner'`, scopeId)!.c);
+        if (owners <= 1) return 'last_owner';
+      }
+      apply();
+      return 'ok';
+    }));
   }
 
   // ---- users
@@ -98,17 +115,16 @@ export class SqliteStore implements Store {
   listOrgMembers(orgId: string) {
     return wrap(() => all<MemberView>(this.db, 'SELECT u.id AS user_id, u.email, u.display_name, m.role, m.created_at FROM org_members m JOIN users u ON u.id = m.user_id WHERE m.org_id = ? ORDER BY u.display_name', orgId));
   }
-  setOrgMemberRole(orgId: string, userId: string, role: string) {
-    return wrap(() => { run(this.db, 'UPDATE org_members SET role = ? WHERE org_id = ? AND user_id = ?', role, orgId, userId); });
+  setOrgMemberRole(orgId: string, userId: string, expectedRole: string, role: string) {
+    return this.changeMembership({ table: 'org_members', key: 'org_id' }, orgId, userId, expectedRole, role, () => {
+      run(this.db, 'UPDATE org_members SET role = ? WHERE org_id = ? AND user_id = ?', role, orgId, userId);
+    });
   }
-  removeOrgMember(orgId: string, userId: string) {
-    return wrap(() => tx(this.db, () => {
+  removeOrgMember(orgId: string, userId: string, expectedRole: string) {
+    return this.changeMembership({ table: 'org_members', key: 'org_id' }, orgId, userId, expectedRole, null, () => {
       run(this.db, 'DELETE FROM project_members WHERE user_id = ? AND project_id IN (SELECT id FROM projects WHERE org_id = ?)', userId, orgId);
       run(this.db, 'DELETE FROM org_members WHERE org_id = ? AND user_id = ?', orgId, userId);
-    }));
-  }
-  countOrgOwners(orgId: string) {
-    return wrap(() => Number(one<{ c: number }>(this.db, "SELECT COUNT(*) AS c FROM org_members WHERE org_id = ? AND role = 'owner'", orgId)!.c));
+    });
   }
   isEmailOrgMember(orgId: string, email: string) {
     return wrap(() => !!one(this.db, 'SELECT 1 FROM org_members m JOIN users u ON u.id = m.user_id WHERE m.org_id = ? AND u.email = ?', orgId, email));
@@ -135,11 +151,13 @@ export class SqliteStore implements Store {
   }
   acceptInvitation(inv: InvitationRow, userId: string, now: string) {
     return wrap(() => tx(this.db, () => {
+      const claimed = run(this.db, "UPDATE invitations SET status = 'accepted', accepted_by = ?, accepted_at = ? WHERE id = ? AND status = 'pending' AND expires_at > ?", userId, now, inv.id, now);
+      if (Number(claimed.changes) === 0) return false;
       insert(this.db, 'org_members', { org_id: inv.org_id, user_id: userId, role: inv.org_role, created_at: now }, true);
       if (inv.project_id && inv.project_role) {
         insert(this.db, 'project_members', { project_id: inv.project_id, user_id: userId, role: inv.project_role, created_at: now }, true);
       }
-      run(this.db, "UPDATE invitations SET status = 'accepted', accepted_by = ?, accepted_at = ? WHERE id = ?", userId, now, inv.id);
+      return true;
     }));
   }
 
@@ -180,14 +198,15 @@ export class SqliteStore implements Store {
   addProjectMember(projectId: string, userId: string, role: string, now: string) {
     return wrap(() => insert(this.db, 'project_members', { project_id: projectId, user_id: userId, role, created_at: now }));
   }
-  setProjectMemberRole(projectId: string, userId: string, role: string) {
-    return wrap(() => { run(this.db, 'UPDATE project_members SET role = ? WHERE project_id = ? AND user_id = ?', role, projectId, userId); });
+  setProjectMemberRole(projectId: string, userId: string, expectedRole: string, role: string) {
+    return this.changeMembership({ table: 'project_members', key: 'project_id' }, projectId, userId, expectedRole, role, () => {
+      run(this.db, 'UPDATE project_members SET role = ? WHERE project_id = ? AND user_id = ?', role, projectId, userId);
+    });
   }
-  removeProjectMember(projectId: string, userId: string) {
-    return wrap(() => { run(this.db, 'DELETE FROM project_members WHERE project_id = ? AND user_id = ?', projectId, userId); });
-  }
-  countProjectOwners(projectId: string) {
-    return wrap(() => Number(one<{ c: number }>(this.db, "SELECT COUNT(*) AS c FROM project_members WHERE project_id = ? AND role = 'owner'", projectId)!.c));
+  removeProjectMember(projectId: string, userId: string, expectedRole: string) {
+    return this.changeMembership({ table: 'project_members', key: 'project_id' }, projectId, userId, expectedRole, null, () => {
+      run(this.db, 'DELETE FROM project_members WHERE project_id = ? AND user_id = ?', projectId, userId);
+    });
   }
 
   // ---- audit
