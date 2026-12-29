@@ -10,7 +10,7 @@
     "typecheck": "tsc --noEmit -p tsconfig.json",
     "openapi": "node scripts/export-openapi.ts",
     "grant-role": "node --env-file-if-exists=../../.env scripts/grant-role.ts",
-    "test:mongodb": "node --env-file-if-exists=../../.env.test --test --test-concurrency=1 test/"
+    "test:mongodb": "node --env-file-if-exists=../../.env.test --test --test-concurrency=1 --test-timeout=180000 --test-force-exit test/"
   },
   "dependencies": {
     "@arunga/permissions": "0.1.0",

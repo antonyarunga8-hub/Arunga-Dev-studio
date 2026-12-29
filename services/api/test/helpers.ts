@@ -38,16 +38,29 @@ async function mongoClient() {
       uri = rs.getUri();
       stopServer = async () => { await rs.stop(); };
     }
-    const client = await new MongoClient(uri, { appName: 'arunga-dev-studio-tests' }).connect();
-    if (EXTERNAL_URI) await assertTestUserIsScoped(client);
+    // An open client keeps retrying a lost connection and so keeps this process
+    // alive forever: always close it, even when setup or cleanup fails.
+    const client = new MongoClient(uri, { appName: 'arunga-dev-studio-tests' });
+    const close = async () => {
+      try { await client.close(); } finally { await stopServer(); }
+    };
+    try {
+      await client.connect();
+      if (EXTERNAL_URI) await assertTestUserIsScoped(client);
+    } catch (err) {
+      await close();
+      throw err;
+    }
     return {
       client,
       stop: async () => {
-        // Remove only what these tests created.
-        if (EXTERNAL_URI) await emptyDb(client, EXTERNAL_DB);
-        for (const name of createdDbs) await client.db(name).dropDatabase().catch(() => {});
-        await client.close();
-        await stopServer();
+        try {
+          // Remove only what these tests created.
+          if (EXTERNAL_URI) await emptyDb(client, EXTERNAL_DB);
+          for (const name of createdDbs) await client.db(name).dropDatabase().catch(() => {});
+        } finally {
+          await close();
+        }
       },
     };
   })();
@@ -64,10 +77,12 @@ async function assertTestUserIsScoped(client: MongoClient) {
   try {
     await client.db(prod).listCollections({}, { nameOnly: true }).toArray();
   } catch (err) {
-    if ((err as { code?: number }).code === 13) return; // Unauthorized: correctly scoped
+    // Correctly scoped: MongoDB answers 13 (Unauthorized). Atlas shared clusters
+    // answer 8000, which also covers other failures, so match its wording too.
+    const { code, message } = err as { code?: number; message?: string };
+    if (code === 13 || (code === 8000 && /not allowed to do action \[listCollections\]/.test(message ?? ''))) return;
     throw err;
   }
-  await client.close();
   throw new Error(`Refusing to run: the test database user can read "${prod}". Give it readWrite on ${EXTERNAL_DB} only.`);
 }
 
@@ -102,7 +117,7 @@ export async function makeApp(overrides: Partial<Config> = {}) {
   const store = await makeStore();
   const config = loadConfig({
     env: 'test',
-    logLevel: 'silent',
+    logLevel: 'error', // a 500 must leave its cause in the test output
     rateLimits: { authPerMinute: 1000, generalPerMinute: 10000 },
     platformAdminEmails: ['admin@arunga.test'],
     ...overrides,

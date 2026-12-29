@@ -16,9 +16,9 @@ export interface Logger {
   error(msg: string, fields?: Record<string, unknown>): void;
 }
 
-export function createLogger(level: 'info' | 'silent', service = 'api'): Logger {
+export function createLogger(level: 'info' | 'error' | 'silent', service = 'api'): Logger {
   const write = (lvl: string, msg: string, fields?: Record<string, unknown>) => {
-    if (level === 'silent') return;
+    if (level === 'silent' || (level === 'error' && lvl !== 'error')) return;
     const line = JSON.stringify({ ts: new Date().toISOString(), level: lvl, service, msg, ...(redact(fields ?? {}) as object) });
     (lvl === 'error' ? process.stderr : process.stdout).write(line + '\n');
   };

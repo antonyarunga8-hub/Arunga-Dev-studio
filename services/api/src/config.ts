@@ -10,7 +10,7 @@ export interface Config {
   sessionTtlDays: number;
   /** Local bootstrap only: ignored in production (no email verification exists yet). */
   platformAdminEmails: string[];
-  logLevel: 'info' | 'silent';
+  logLevel: 'info' | 'error' | 'silent';
   rateLimits: { authPerMinute: number; generalPerMinute: number };
   enablePayments: boolean;
   /** When set, the API also serves the built web app (same origin, SPA fallback). */
