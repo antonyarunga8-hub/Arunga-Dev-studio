@@ -62,7 +62,7 @@ Data model for all rows below: migration 1 (`services/api/src/db/migrations.ts`)
 | R-131 | Account deletion workflow | — | — | — | NOT_STARTED | — | Needs retention policy decision |
 | R-133 | Production-safe startup + no email-based admin bootstrap in production | — | `assertProductionSafe`, `grant-role` script | — | VERIFIED | T:hardening.test.ts, production smoke test | — |
 | R-134 | Same-origin serving of the web app by the API | — | `WEB_DIST_PATH` in `app.ts` | — | VERIFIED | T:hardening.test.ts, production smoke test | — |
-| R-135 | Retention: requests 30 days, idempotency records 48 hours, audit 1 year | — | `purgeExpired`, `server.ts` | — | VERIFIED | T:stabilisation.test.ts (deletion; the 6-hour timer is not tested) | Phase 1C changes passed on MongoDB, file by file, 2026-12-30 |
+| R-135 | Retention: requests 30 days, idempotency records 48 hours, audit 1 year | — | `purgeExpired`, `server.ts` | — | VERIFIED | T:stabilisation.test.ts (deletion; the hourly timer is not tested) | Phase 1C changes passed on MongoDB, file by file, 2026-12-30 |
 | R-136 | Admin: suspend and reinstate accounts; restricted, audited support access | AdminPage | `/admin/users/*`, `/admin/audit` | platform_admin | VERIFIED | T:stabilisation.test.ts, manual browser check | Phase 1C changes passed on MongoDB, file by file, 2026-12-30 |
 | R-132 | Payments disabled | — | `config.enablePayments = false` hard-coded | — | VERIFIED | `/admin/health` reports `disabled` | Activation requires approval |
 

@@ -9,7 +9,7 @@
 import { isDeepStrictEqual } from 'node:util';
 import { MongoClient, MongoServerError } from 'mongodb';
 import type { ClientSession, Collection, Db, Document, Filter, IndexDescription } from 'mongodb';
-import { DuplicateKeyError, KEYS, TABLES, retentionCutoff } from './types.ts';
+import { DuplicateKeyError, KEYS, REQUEST_LOG_MAX_ROWS, TABLES, retentionCutoff } from './types.ts';
 import type {
   AuditFilter, AuditRow, Effects, IdempotencyRow, InvitationRow, MembershipChange, MemberView, NotificationRow, OrgRemoval, OrgRow, ProjectRow,
   RequestLogFilter, RequestLogRow, Row, SessionRow, Store, TableName, UserRow,
@@ -616,11 +616,16 @@ export class MongoStore implements Store {
     await this.c('idempotency_keys').deleteOne({ user_id: r.user_id, idem_key: r.idem_key, status: 0, created_at: r.created_at });
   }
 
-  async purgeExpired(now: Date) {
+  async purgeExpired(now: Date, maxRequestLogRows = REQUEST_LOG_MAX_ROWS) {
     const purge = async (table: TableName, column: string, kind: Parameters<typeof retentionCutoff>[1]) =>
       (await this.c(table).deleteMany({ [column]: { $lt: retentionCutoff(now, kind) } })).deletedCount;
+    const trimRequestLog = async () => {
+      const [oldestKept] = await this.c('request_log').find({}, { projection: { occurred_at: 1 } })
+        .sort({ occurred_at: -1 }).skip(maxRequestLogRows - 1).limit(1).toArray();
+      return oldestKept ? (await this.c('request_log').deleteMany({ occurred_at: { $lt: oldestKept.occurred_at } })).deletedCount : 0;
+    };
     return {
-      requestLog: await purge('request_log', 'occurred_at', 'requestLog'),
+      requestLog: await purge('request_log', 'occurred_at', 'requestLog') + await trimRequestLog(),
       idempotencyKeys: await purge('idempotency_keys', 'created_at', 'idempotencyKeys'),
       auditEvents: await purge('audit_events', 'occurred_at', 'auditEvents'),
     };

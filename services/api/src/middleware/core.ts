@@ -101,6 +101,8 @@ export function rateLimiter(limitPerMinute: number, bucket: string) {
     res.set('RateLimit-Limit', String(limitPerMinute));
     res.set('RateLimit-Remaining', String(Math.max(0, limitPerMinute - h.count)));
     if (h.count > limitPerMinute) {
+      // One request-log entry per client and minute shows the refusals; the rest add nothing.
+      if (h.count > limitPerMinute + 1) res.locals.skipRequestLog = true;
       res.set('Retry-After', String(Math.ceil((h.resetAt - now) / 1000)));
       return next(new AppError(429, 'RATE_LIMITED', 'Too many requests; retry later'));
     }
@@ -108,18 +110,39 @@ export function rateLimiter(limitPerMinute: number, bucket: string) {
   };
 }
 
-/** Persists one metadata row per request for admin troubleshooting. Bodies are never stored. */
-export function requestLog({ store, log }: Services) {
+const LOGGED_PATH_LENGTH = 300;
+const LOGGED_IP_LENGTH = 64;
+
+/**
+ * Persists metadata of API requests for admin troubleshooting. Bodies are never stored.
+ * Anyone can send requests, so what is saved is bounded: short fields, one entry per
+ * minute for a rate-limited client, and a maximum per minute for all clients together.
+ * The console log still has every request.
+ */
+export function requestLog({ store, log, config }: Services) {
+  let saved = 0;
+  let resetAt = 0;
+  const withinLimit = () => {
+    const now = Date.now();
+    if (resetAt <= now) {
+      saved = 0;
+      resetAt = now + 60_000;
+    }
+    saved++;
+    if (saved === config.requestLogPerMinute + 1) log.error('request_log_limited', { perMinute: config.requestLogPerMinute });
+    return saved <= config.requestLogPerMinute;
+  };
   return (req: Request, res: Response, next: NextFunction) => {
     const start = process.hrtime.bigint();
+    const isApi = /^\/api(\/|$)/i.test(req.path);
     res.on('finish', () => {
       const durationMs = Number(process.hrtime.bigint() - start) / 1e6;
       const routePath = (res.locals.route as string | undefined) ?? '(unmatched)';
       const errorCode = (res.locals.errorCode as string | undefined) ?? null;
-      store.insertRequestLog({
-        request_id: req.ctx.requestId, occurred_at: nowIso(), method: req.method, route: routePath, path: req.path,
+      if (isApi && !res.locals.skipRequestLog && withinLimit()) store.insertRequestLog({
+        request_id: req.ctx.requestId, occurred_at: nowIso(), method: req.method, route: routePath, path: req.path.slice(0, LOGGED_PATH_LENGTH),
         status: res.statusCode, duration_ms: Math.round(durationMs * 100) / 100,
-        user_id: req.ctx.user?.id ?? null, error_code: errorCode, ip: req.ctx.ip,
+        user_id: req.ctx.user?.id ?? null, error_code: errorCode, ip: req.ctx.ip.slice(0, LOGGED_IP_LENGTH),
       }).catch((err) => log.error('request_log_write_failed', { requestId: req.ctx.requestId, err: String(err) }));
       log.info('request', {
         requestId: req.ctx.requestId, method: req.method, route: routePath, status: res.statusCode,

@@ -72,9 +72,11 @@ Every collection is created with a `$jsonSchema` validator (`validationLevel: st
 | Check | Result |
 |---|---|
 | Type-check | clean |
-| API suite on SQLite (`npm test -w @arunga/api`) | 80 passed, 0 failed, 4 skipped (MongoDB-only tests), 2026-12-30, including Phase 1C |
-| Phase 1C changes on MongoDB | passed **file by file**, 2026-12-30: all 11 files, 3 of them after a rerun (see below). No uninterrupted full run. The MongoDB results in the next rows are for the code before Phase 1C |
+| API suite on SQLite (`npm test -w @arunga/api`) | 84 passed, 0 failed, 4 skipped (MongoDB-only tests), 2026-12-30, including Phase 1C and the request-log limits |
+| Phase 1C changes on MongoDB | passed **file by file**, 2026-12-30: all 11 files, 3 of them after a rerun (see below). An uninterrupted full run followed (see below). The 55-test run in the next row is for the code before Phase 1C |
 | API suite on MongoDB (`npm run test:mongodb -w @arunga/api`) | 55 passed, 0 failed, 0 skipped, in one 25.6-minute run on 2026-12-29 (code committed as `e84bd26`). Atlas M0, MongoDB 8.0, database `arunga_dev_studio_test`; the database was empty afterwards |
+| Uninterrupted full run including Phase 1C | 84 passed, 0 failed, 0 skipped, in one 34-minute run on 2026-12-30 (commit `7f7ba77`, driver 6.22.0) |
+| Driver 7.10.1 and request-log limits (after `7f7ba77`) | 88 passed, 0 failed, 0 skipped, in one uninterrupted 33-minute run on 2026-12-30 |
 | Migration rules: dry run, refusal, resume (`test/migration-safety.test.ts`) | passed on MongoDB in the same run; also passes with an in-memory SQLite stand-in as the target |
 | Migration test (`test/migration.test.ts`, MongoDB-only) | passed on MongoDB in the same run, using generated test data |
 
@@ -144,5 +146,5 @@ Source: MongoDB docs, "Atlas Free Cluster Limits", read 2026-12-23. **This is a 
 | Not available | Private endpoints, network peering, server-side JavaScript, auditing, Performance Advisor, log download |
 
 Consequences for this app:
-- The server deletes requests after 30 days, idempotency records after 48 hours and audit events after 1 year. It does this at start and every 6 hours, only while running. Notifications, sessions and invitations are not deleted yet.
+- The server deletes requests after 30 days (sooner above 100,000 rows), idempotency records after 48 hours and audit events after 1 year. It does this at start and every hour, only while running. Notifications, sessions and invitations are not deleted yet.
 - No backups: take regular `mongodump` exports until a paid tier is approved.

@@ -12,6 +12,8 @@ export interface Config {
   platformAdminEmails: string[];
   logLevel: 'info' | 'error' | 'silent';
   rateLimits: { authPerMinute: number; generalPerMinute: number };
+  /** Most request-log entries saved per minute, for all clients together. */
+  requestLogPerMinute: number;
   enablePayments: boolean;
   /** When set, the API also serves the built web app (same origin, SPA fallback). */
   webDistPath: string | null;
@@ -55,6 +57,7 @@ export function loadConfig(overrides: Partial<Config> = {}): Config {
     platformAdminEmails: env === 'production' ? [] : list(process.env.PLATFORM_ADMIN_EMAILS).map((e) => e.toLowerCase()),
     logLevel: env === 'test' ? 'silent' : 'info',
     rateLimits: { authPerMinute: 10, generalPerMinute: 600 },
+    requestLogPerMinute: 600,
     // Hard-disabled: payment activation requires explicit owner approval and a
     // code change reviewed for that purpose. The env var is intentionally ignored.
     enablePayments: false,

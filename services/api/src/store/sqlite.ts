@@ -3,7 +3,7 @@
 // apart from normal application writes.
 import { all, one, openDatabase, run, tx } from '../db/database.ts';
 import type { Db } from '../db/database.ts';
-import { DuplicateKeyError, KEYS, TABLES, retentionCutoff } from './types.ts';
+import { DuplicateKeyError, KEYS, REQUEST_LOG_MAX_ROWS, TABLES, retentionCutoff } from './types.ts';
 import type {
   AuditFilter, AuditRow, Effects, IdempotencyRow, InvitationRow, MembershipChange, MemberView, NotificationRow, OrgRemoval, OrgRow, ProjectRow,
   RequestLogFilter, RequestLogRow, Row, SessionRow, Store, TableName, UserRow,
@@ -358,12 +358,14 @@ export class SqliteStore implements Store {
     return wrap(() => { run(this.db, 'DELETE FROM idempotency_keys WHERE user_id = ? AND idem_key = ? AND status = 0 AND created_at = ?', r.user_id, r.idem_key, r.created_at); });
   }
 
-  purgeExpired(now: Date) {
+  purgeExpired(now: Date, maxRequestLogRows = REQUEST_LOG_MAX_ROWS) {
     return wrap(() => {
       const purge = (table: string, column: string, kind: Parameters<typeof retentionCutoff>[1]) =>
         Number(run(this.db, `DELETE FROM ${table} WHERE ${column} < ?`, retentionCutoff(now, kind)).changes);
+      const oldestKept = () => one<{ occurred_at: string }>(this.db, 'SELECT occurred_at FROM request_log ORDER BY occurred_at DESC LIMIT 1 OFFSET ?', maxRequestLogRows - 1)?.occurred_at ?? '';
       return {
-        requestLog: purge('request_log', 'occurred_at', 'requestLog'),
+        requestLog: purge('request_log', 'occurred_at', 'requestLog')
+          + Number(run(this.db, 'DELETE FROM request_log WHERE occurred_at < ?', oldestKept()).changes),
         idempotencyKeys: purge('idempotency_keys', 'created_at', 'idempotencyKeys'),
         auditEvents: purge('audit_events', 'occurred_at', 'auditEvents'),
       };

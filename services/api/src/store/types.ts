@@ -82,6 +82,8 @@ export interface OrgRemoval {
 export const RETENTION_DAYS = { requestLog: 30, idempotencyKeys: 2, auditEvents: 365 } as const;
 export const retentionCutoff = (now: Date, kind: keyof typeof RETENTION_DAYS) =>
   new Date(now.getTime() - RETENTION_DAYS[kind] * 86_400_000).toISOString();
+/** With at most `requestLogPerMinute` new entries between hourly purges, keeps the request log far below a small database's size. */
+export const REQUEST_LOG_MAX_ROWS = 100_000;
 
 export interface Store {
   readonly driver: 'sqlite' | 'mongodb';
@@ -189,8 +191,11 @@ export interface Store {
   /** Gives the key back after a request that changed nothing. */
   releaseIdempotency(r: IdempotencyRow): Promise<void>;
 
-  /** Deletes records older than RETENTION_DAYS and returns how many. */
-  purgeExpired(now: Date): Promise<Record<keyof typeof RETENTION_DAYS, number>>;
+  /**
+   * Deletes records older than RETENTION_DAYS, and the oldest request-log entries above
+   * `maxRequestLogRows` (default REQUEST_LOG_MAX_ROWS). Returns how many.
+   */
+  purgeExpired(now: Date, maxRequestLogRows?: number): Promise<Record<keyof typeof RETENTION_DAYS, number>>;
 
   // operational counts
   counts(now: string): Promise<{ users: number; organizations: number; projects: number; activeSessions: number }>;
