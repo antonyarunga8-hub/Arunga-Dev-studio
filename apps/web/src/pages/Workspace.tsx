@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react';
 import type { FormEvent } from 'react';
 import { ORG_ROLES, PROJECT_ROLES } from '@arunga/permissions';
-import { api, newIdempotencyKey } from '../api.ts';
+import { api, ApiError, newIdempotencyKey } from '../api.ts';
 import type { AuditEvent, Invitation, Member, Org, Project } from '../api.ts';
 import { useSession } from '../App.tsx';
 import { linkProps, navigate } from '../router.ts';
@@ -17,7 +17,7 @@ export function Dashboard({ orgId }: { orgId?: string }) {
   }, [orgId, current]);
   if (!current) return <CreateOrgPanel first />;
   if (!orgId) return null;
-  return <OrgHome orgId={orgId} />;
+  return <OrgHome key={orgId} orgId={orgId} />;
 }
 
 function CreateOrgPanel({ first = false }: { first?: boolean }) {
@@ -252,12 +252,29 @@ function AddProjectMember({ orgId, projectId, existing, onAdded }: { orgId: stri
   );
 }
 
-function MemberTable({ members, roles, canManage, onRole, onRemove, onChanged }: {
+function MemberTable({ members, roles, canManage, onTakeOver, onRole, onRemove, onChanged }: {
   members: Member[]; roles: readonly string[]; canManage: boolean;
   onRole: (userId: string, role: string) => Promise<unknown>; onRemove: (userId: string) => Promise<unknown>; onChanged: () => void;
+  /** Removes the member and makes the caller owner of the projects only the member owned. */
+  onTakeOver?: (userId: string) => Promise<unknown>;
 }) {
   const { user } = useSession();
   const { pending, error, run } = useAction();
+  async function remove(m: Member) {
+    if (!confirm(`Remove ${m.displayName}?`)) return;
+    await run(async () => {
+      try {
+        await onRemove(m.userId);
+      } catch (e) {
+        const d = e instanceof ApiError ? (e.details as { reason?: string; projects?: { name: string }[] } | undefined) : undefined;
+        if (d?.reason !== 'sole_project_owner' || !onTakeOver || m.userId === user.id) throw e;
+        const names = (d.projects ?? []).map((p) => p.name).join(', ');
+        if (!confirm(`${m.displayName} is the only owner of: ${names}.\n\nBecome the owner yourself and remove them?`)) throw e;
+        await onTakeOver(m.userId);
+      }
+    });
+    onChanged();
+  }
   if (!members.length) return <Empty title="No members" />;
   return (
     <>
@@ -278,7 +295,7 @@ function MemberTable({ members, roles, canManage, onRole, onRemove, onChanged }:
               </td>
               {canManage && (
                 <td><button className="btn btn-ghost btn-sm" disabled={pending}
-                  onClick={async () => { if (confirm(`Remove ${m.displayName}?`)) { await run(() => onRemove(m.userId)); onChanged(); } }}>Remove</button></td>
+                  onClick={() => void remove(m)}>Remove</button></td>
               )}
             </tr>
           ))}
@@ -313,6 +330,7 @@ export function OrgMembersPage({ orgId }: { orgId: string }) {
           <MemberTable members={members.data!.members} roles={ORG_ROLES} canManage={perms.has('org.member.manage')}
             onRole={(uid, role) => api('PATCH', `/organizations/${orgId}/members/${uid}`, { role })}
             onRemove={(uid) => api('DELETE', `/organizations/${orgId}/members/${uid}`)}
+            onTakeOver={org.data!.organization.myRole === 'owner' ? (uid) => api('DELETE', `/organizations/${orgId}/members/${uid}?transferProjects=true`) : undefined}
             onChanged={members.reload} />
         )}
       </section>

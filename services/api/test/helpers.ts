@@ -56,6 +56,7 @@ async function mongoClient() {
       stop: async () => {
         try {
           // Remove only what these tests created.
+          await Promise.all(logWrites);
           if (EXTERNAL_URI) await emptyDb(client, EXTERNAL_DB);
           for (const name of createdDbs) await client.db(name).dropDatabase().catch(() => {});
         } finally {
@@ -88,7 +89,22 @@ async function assertTestUserIsScoped(client: MongoClient) {
 
 async function emptyDb(client: MongoClient, name: string) {
   const db = client.db(name);
-  for (const c of await db.listCollections({}, { nameOnly: true }).toArray()) await db.collection(c.name).drop().catch(() => {});
+  for (const c of await db.listCollections({}, { nameOnly: true }).toArray()) await db.collection(c.name).drop();
+}
+
+// The server saves request-log entries just after it has answered. One that arrived
+// after the shared database was emptied would recreate that collection without its
+// validation rules, so wait for them first.
+const logWrites = new Set<Promise<unknown>>();
+function trackLogWrites(store: Store): Store {
+  const insert = store.insertRequestLog.bind(store);
+  store.insertRequestLog = (row) => {
+    const write = insert(row);
+    const settled = write.catch(() => {}).finally(() => logWrites.delete(settled));
+    logWrites.add(settled);
+    return write;
+  };
+  return store;
 }
 
 after(async () => {
@@ -99,14 +115,16 @@ export async function makeStore(): Promise<Store> {
   if (TEST_DRIVER === 'mongodb') {
     const client = await mongoClient();
     let name = EXTERNAL_DB;
-    if (EXTERNAL_URI) await emptyDb(client, name);
-    else {
+    if (EXTERNAL_URI) {
+      await Promise.all(logWrites);
+      await emptyDb(client, name);
+    } else {
       name = `ads_test_${newId().replace(/-/g, '').slice(0, 24)}`;
       createdDbs.push(name);
     }
     const store = new MongoStore(client, name);
     await store.init();
-    return store;
+    return trackLogWrites(store);
   }
   const store = new SqliteStore(':memory:');
   await store.init();
@@ -124,6 +142,26 @@ export async function makeApp(overrides: Partial<Config> = {}) {
   });
   const { app } = createApp(store, config);
   return { app, store, config };
+}
+
+/**
+ * The same store, but every call first yields to the event loop, as a networked
+ * database does. Without this, in-process SQLite hides check-then-act races.
+ * `afterCall` runs once a call has finished, before its caller sees the result.
+ */
+export function overlapping(store: Store, afterCall?: (method: string) => Promise<void>): Store {
+  return new Proxy(store, {
+    get(target, key) {
+      const value = Reflect.get(target, key, target);
+      if (typeof value !== 'function') return value;
+      return async (...args: unknown[]) => {
+        await new Promise((r) => setTimeout(r, 5));
+        const out = await value.apply(target, args);
+        await afterCall?.(String(key));
+        return out;
+      };
+    },
+  });
 }
 
 export interface TestUser {

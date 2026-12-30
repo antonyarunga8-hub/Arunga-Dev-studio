@@ -8,8 +8,8 @@ import { AppError, assertMembershipChanged, conflict, forbidden, invalid, notFou
 import { route } from '../lib/route.ts';
 import { SLUG_RE, slugify } from '../lib/slug.ts';
 import { orgRoleOf, projectAccess, requireOrg, requireProject } from './access.ts';
-import { audit } from './audit.ts';
-import { notify } from './users.ts';
+import { auditRow } from './audit.ts';
+import { notificationRow } from './users.ts';
 
 function projectJson(x: object, extra: Record<string, unknown> = {}) {
   const p = x as Record<string, unknown>;
@@ -53,16 +53,19 @@ export function projectsRouter(s: Services): Router {
       }
       const id = newId();
       const now = nowIso();
+      let created: boolean;
       try {
-        await db.createProjectWithOwner({
+        created = await db.createProjectWithOwner({
           id, org_id: body.orgId, name: body.name, slug, description: body.description, status: 'active',
           created_by: req.ctx.user!.id, created_at: now, updated_at: now, version: 1,
-        }, req.ctx.user!.id, now);
+        }, req.ctx.user!.id, now, {
+          audit: [auditRow(req, { action: 'project.create', orgId: body.orgId, projectId: id, targetType: 'project', targetId: id, metadata: { name: body.name, slug } })],
+        });
       } catch (err) {
         if (err instanceof DuplicateKeyError) throw conflict('A project with this slug already exists in the organization', { field: 'slug' });
         throw err;
       }
-      await audit(db, req, { action: 'project.create', orgId: body.orgId, projectId: id, targetType: 'project', targetId: id, metadata: { name: body.name, slug } });
+      if (!created) throw notFound('Organization');
       res.status(201).json({ project: projectJson((await db.getProject(id))!, { myRole: 'owner' }) });
     },
   });
@@ -87,9 +90,10 @@ export function projectsRouter(s: Services): Router {
     handler: async (req, res, { body }) => {
       const a = await requireProject(db, req, String(req.params.projectId), 'project.update');
       if (a.project.status === 'archived') throw conflict('Archived projects are read-only; unarchive first');
-      const changed = await db.updateProject(a.project.id, body.name ?? a.project.name, body.description ?? a.project.description, body.version, nowIso());
+      const changed = await db.updateProject(a.project.id, body.name ?? a.project.name, body.description ?? a.project.description, body.version, nowIso(), {
+        audit: [auditRow(req, { action: 'project.update', orgId: a.project.org_id, projectId: a.project.id, targetType: 'project', targetId: a.project.id, metadata: { fields: Object.keys(body).filter((k) => k !== 'version') } })],
+      });
       if (!changed) throw new AppError(409, 'VERSION_CONFLICT', 'Project was modified by someone else; reload and retry');
-      await audit(db, req, { action: 'project.update', orgId: a.project.org_id, projectId: a.project.id, targetType: 'project', targetId: a.project.id, metadata: { fields: Object.keys(body).filter((k) => k !== 'version') } });
       res.json({ project: projectJson((await db.getProject(a.project.id))!, { myRole: a.projectRole }) });
     },
   });
@@ -100,8 +104,9 @@ export function projectsRouter(s: Services): Router {
       summary: `${action === 'archive' ? 'Archive' : 'Restore'} a project`, audit: [`project.${action}`],
       handler: async (req, res) => {
         const a = await requireProject(db, req, String(req.params.projectId), 'project.archive');
-        await db.setProjectStatus(a.project.id, status, nowIso());
-        await audit(db, req, { action: `project.${action}`, orgId: a.project.org_id, projectId: a.project.id, targetType: 'project', targetId: a.project.id });
+        await db.setProjectStatus(a.project.id, status, nowIso(), {
+          audit: [auditRow(req, { action: `project.${action}`, orgId: a.project.org_id, projectId: a.project.id, targetType: 'project', targetId: a.project.id })],
+        });
         res.json({ project: projectJson((await db.getProject(a.project.id))!, { myRole: a.projectRole }) });
       },
     });
@@ -125,17 +130,21 @@ export function projectsRouter(s: Services): Router {
       const a = await requireProject(db, req, String(req.params.projectId), 'project.member.manage');
       const orgId = a.project.org_id;
       // Tenant boundary: only members of the owning organization can be added directly.
-      if (!(await orgRoleOf(db, orgId, body.userId))) throw invalid('User is not a member of this organization; send an invitation instead');
+      const outsider = () => invalid('User is not a member of this organization; send an invitation instead');
+      if (!(await orgRoleOf(db, orgId, body.userId))) throw outsider();
       if (body.role === 'owner' && a.projectRole !== 'owner' && a.orgRole !== 'owner') throw forbidden('project.owner');
       if (await db.getProjectRole(a.project.id, body.userId)) throw conflict('User is already a project member');
+      let added: boolean;
       try {
-        await db.addProjectMember(a.project.id, body.userId, body.role, nowIso());
+        added = await db.addProjectMember(orgId, a.project.id, body.userId, body.role, nowIso(), {
+          audit: [auditRow(req, { action: 'project.member.add', orgId, projectId: a.project.id, targetType: 'user', targetId: body.userId, metadata: { role: body.role } })],
+          notify: [notificationRow(body.userId, { kind: 'project.member_added', title: `You were added to ${a.project.name} as ${body.role}`, orgId, projectId: a.project.id })],
+        });
       } catch (err) {
         if (err instanceof DuplicateKeyError) throw conflict('User is already a project member');
         throw err;
       }
-      await audit(db, req, { action: 'project.member.add', orgId, projectId: a.project.id, targetType: 'user', targetId: body.userId, metadata: { role: body.role } });
-      await notify(db, body.userId, { kind: 'project.member_added', title: `You were added to ${a.project.name} as ${body.role}`, orgId, projectId: a.project.id });
+      if (!added) throw outsider();
       res.status(201).json({ userId: body.userId, role: body.role });
     },
   });
@@ -151,8 +160,9 @@ export function projectsRouter(s: Services): Router {
       if (!curRole) throw notFound('Project member');
       const callerIsOwner = a.projectRole === 'owner' || a.orgRole === 'owner';
       if ((body.role === 'owner' || curRole === 'owner') && !callerIsOwner) throw forbidden('project.owner');
-      assertMembershipChanged(await db.setProjectMemberRole(a.project.id, targetId, curRole, body.role), 'A project');
-      await audit(db, req, { action: 'project.member.role_change', orgId: a.project.org_id, projectId: a.project.id, targetType: 'user', targetId, metadata: { from: curRole, to: body.role } });
+      assertMembershipChanged(await db.setProjectMemberRole(a.project.id, targetId, curRole, body.role, {
+        audit: [auditRow(req, { action: 'project.member.role_change', orgId: a.project.org_id, projectId: a.project.id, targetType: 'user', targetId, metadata: { from: curRole, to: body.role } })],
+      }), 'A project');
       res.json({ userId: targetId, role: body.role });
     },
   });
@@ -168,8 +178,9 @@ export function projectsRouter(s: Services): Router {
       const curRole = await db.getProjectRole(projectId, targetId);
       if (!curRole) throw notFound('Project member');
       if (curRole === 'owner' && !isSelf && a.projectRole !== 'owner' && a.orgRole !== 'owner') throw forbidden('project.owner');
-      assertMembershipChanged(await db.removeProjectMember(projectId, targetId, curRole), 'A project');
-      await audit(db, req, { action: 'project.member.remove', orgId: a.project.org_id, projectId, targetType: 'user', targetId, metadata: { self: isSelf } });
+      assertMembershipChanged(await db.removeProjectMember(projectId, targetId, curRole, {
+        audit: [auditRow(req, { action: 'project.member.remove', orgId: a.project.org_id, projectId, targetType: 'user', targetId, metadata: { self: isSelf } })],
+      }), 'A project');
       res.status(204).end();
     },
   });

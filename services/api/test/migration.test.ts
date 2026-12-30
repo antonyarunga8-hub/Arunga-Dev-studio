@@ -38,7 +38,7 @@ test('migrates every table from SQLite to MongoDB without loss, leaves SQLite un
 
     // 2. Migrate.
     const mongo = await makeStore();
-    const report = await migrateSqliteToMongo(file, mongo);
+    const report = await migrateSqliteToMongo(file, mongo, { includeTransient: true });
     assert.equal(report.ok, true, JSON.stringify(report.tables));
     for (const t of TABLES) {
       const row = report.tables.find((x) => x.table === t)!;

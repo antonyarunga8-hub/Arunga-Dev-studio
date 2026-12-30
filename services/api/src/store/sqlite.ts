@@ -3,9 +3,9 @@
 // apart from normal application writes.
 import { all, one, openDatabase, run, tx } from '../db/database.ts';
 import type { Db } from '../db/database.ts';
-import { DuplicateKeyError, TABLES } from './types.ts';
+import { DuplicateKeyError, KEYS, TABLES, retentionCutoff } from './types.ts';
 import type {
-  AuditFilter, AuditRow, IdempotencyRow, InvitationRow, MembershipChange, MemberView, NotificationRow, OrgRow, ProjectRow,
+  AuditFilter, AuditRow, Effects, IdempotencyRow, InvitationRow, MembershipChange, MemberView, NotificationRow, OrgRemoval, OrgRow, ProjectRow,
   RequestLogFilter, RequestLogRow, Row, SessionRow, Store, TableName, UserRow,
 } from './types.ts';
 
@@ -36,12 +36,28 @@ export class SqliteStore implements Store {
     return wrap(() => ({ schemaVersion: Number(one<{ v: number }>(this.db, 'SELECT MAX(id) AS v FROM schema_migrations')?.v ?? 0) }));
   }
 
+  /** Runs `fn` in one transaction and, if `made` says it changed something, saves its effects with it. */
+  private change<T>(fn: () => T, fx?: Effects, made: (result: T) => boolean = () => true): Promise<T> {
+    return wrap(() => tx(this.db, () => {
+      const result = fn();
+      if (made(result)) this.apply(fx);
+      return result;
+    }));
+  }
+  private apply(fx?: Effects) {
+    if (fx?.session) insert(this.db, 'sessions', { ...fx.session });
+    for (const n of fx?.notify ?? []) insert(this.db, 'notifications', { ...n });
+    for (const e of fx?.audit ?? []) insert(this.db, 'audit_events', { ...e });
+  }
+  private update(sql: string, ...params: unknown[]) { return Number(run(this.db, sql, ...params).changes) > 0; }
+  private isOrgMember(orgId: string, userId: string) { return !!one(this.db, 'SELECT 1 FROM org_members WHERE org_id = ? AND user_id = ?', orgId, userId); }
+
   /** Runs `apply` in one transaction with the expected-role and last-owner checks. */
   private changeMembership(
     scope: { table: 'org_members'; key: 'org_id' } | { table: 'project_members'; key: 'project_id' },
-    scopeId: string, userId: string, expectedRole: string, nextRole: string | null, apply: () => void,
+    scopeId: string, userId: string, expectedRole: string, nextRole: string | null, apply: () => void, fx?: Effects,
   ): Promise<MembershipChange> {
-    return wrap(() => tx(this.db, () => {
+    return this.change<MembershipChange>(() => {
       const current = one<{ role: string }>(this.db, `SELECT role FROM ${scope.table} WHERE ${scope.key} = ? AND user_id = ?`, scopeId, userId);
       if (current?.role !== expectedRole) return 'stale';
       if (expectedRole === 'owner' && nextRole !== 'owner') {
@@ -50,28 +66,35 @@ export class SqliteStore implements Store {
       }
       apply();
       return 'ok';
-    }));
+    }, fx, (r) => r === 'ok');
   }
 
   // ---- users
   getUserById(id: string) { return wrap(() => one<UserRow>(this.db, 'SELECT * FROM users WHERE id = ?', id) ?? null); }
   getUserByEmail(email: string) { return wrap(() => one<UserRow>(this.db, 'SELECT * FROM users WHERE email = ?', email) ?? null); }
-  insertUser(u: UserRow) { return wrap(() => insert(this.db, 'users', { ...u })); }
-  updateUserProfile(id: string, displayName: string, settingsJson: string, now: string) {
-    return wrap(() => { run(this.db, 'UPDATE users SET display_name = ?, settings_json = ?, updated_at = ? WHERE id = ?', displayName, settingsJson, now, id); });
+  insertUser(u: UserRow, fx?: Effects) { return this.change(() => insert(this.db, 'users', { ...u }), fx); }
+  updateUserProfile(id: string, displayName: string, settingsJson: string, now: string, fx?: Effects) {
+    return this.change(() => { run(this.db, 'UPDATE users SET display_name = ?, settings_json = ?, updated_at = ? WHERE id = ?', displayName, settingsJson, now, id); }, fx);
   }
-  changePassword(userId: string, hash: string, keepSessionId: string | null, now: string) {
-    return wrap(() => tx(this.db, () => {
+  changePassword(userId: string, hash: string, keepSessionId: string | null, now: string, fx?: Effects) {
+    return this.change(() => {
       run(this.db, 'UPDATE users SET password_hash = ?, updated_at = ? WHERE id = ?', hash, now, userId);
       run(this.db, 'UPDATE sessions SET revoked_at = ? WHERE user_id = ? AND id IS NOT ? AND revoked_at IS NULL', now, userId, keepSessionId);
-    }));
+    }, fx);
   }
-  setPlatformRole(userId: string, role: string | null, now: string) {
-    return wrap(() => { run(this.db, 'UPDATE users SET platform_role = ?, updated_at = ? WHERE id = ?', role, now, userId); });
+  setPlatformRole(userId: string, role: string | null, now: string, fx?: Effects) {
+    return this.change(() => { run(this.db, 'UPDATE users SET platform_role = ?, updated_at = ? WHERE id = ?', role, now, userId); }, fx);
+  }
+  setUserStatus(userId: string, from: string, to: string, now: string, fx?: Effects) {
+    return this.change(() => {
+      if (!this.update('UPDATE users SET status = ?, updated_at = ? WHERE id = ? AND status = ?', to, now, userId, from)) return false;
+      if (to !== 'active') run(this.db, 'UPDATE sessions SET revoked_at = ? WHERE user_id = ? AND revoked_at IS NULL', now, userId);
+      return true;
+    }, fx, Boolean);
   }
 
   // ---- sessions
-  insertSession(s: SessionRow) { return wrap(() => insert(this.db, 'sessions', { ...s })); }
+  insertSession(s: SessionRow, fx?: Effects) { return this.change(() => insert(this.db, 'sessions', { ...s }), fx); }
   findSessionByTokenHash(tokenHash: string) {
     return wrap(() => {
       const session = one<SessionRow>(this.db, 'SELECT * FROM sessions WHERE token_hash = ?', tokenHash);
@@ -81,7 +104,9 @@ export class SqliteStore implements Store {
     });
   }
   touchSession(id: string, now: string) { return wrap(() => { run(this.db, 'UPDATE sessions SET last_seen_at = ? WHERE id = ?', now, id); }); }
-  revokeSession(id: string, now: string) { return wrap(() => { run(this.db, 'UPDATE sessions SET revoked_at = COALESCE(revoked_at, ?) WHERE id = ?', now, id); }); }
+  revokeSession(id: string, now: string, fx?: Effects) {
+    return this.change(() => { run(this.db, 'UPDATE sessions SET revoked_at = COALESCE(revoked_at, ?) WHERE id = ?', now, id); }, fx);
+  }
   listActiveSessions(userId: string, now: string) {
     return wrap(() => all<SessionRow>(this.db, 'SELECT * FROM sessions WHERE user_id = ? AND revoked_at IS NULL AND expires_at > ? ORDER BY last_seen_at DESC', userId, now));
   }
@@ -100,14 +125,14 @@ export class SqliteStore implements Store {
   }
   getOrg(id: string) { return wrap(() => one<OrgRow>(this.db, 'SELECT * FROM organizations WHERE id = ?', id) ?? null); }
   orgSlugExists(slug: string) { return wrap(() => !!one(this.db, 'SELECT 1 FROM organizations WHERE slug = ?', slug)); }
-  createOrgWithOwner(org: OrgRow, ownerUserId: string, now: string) {
-    return wrap(() => tx(this.db, () => {
+  createOrgWithOwner(org: OrgRow, ownerUserId: string, now: string, fx?: Effects) {
+    return this.change(() => {
       insert(this.db, 'organizations', { ...org });
       insert(this.db, 'org_members', { org_id: org.id, user_id: ownerUserId, role: 'owner', created_at: now });
-    }));
+    }, fx);
   }
-  updateOrgName(id: string, name: string, expectedVersion: number, now: string) {
-    return wrap(() => Number(run(this.db, 'UPDATE organizations SET name = ?, version = version + 1, updated_at = ? WHERE id = ? AND version = ?', name, now, id, expectedVersion).changes) > 0);
+  updateOrgName(id: string, name: string, expectedVersion: number, now: string, fx?: Effects) {
+    return this.change(() => this.update('UPDATE organizations SET name = ?, version = version + 1, updated_at = ? WHERE id = ? AND version = ?', name, now, id, expectedVersion), fx, Boolean);
   }
   getOrgRole(orgId: string, userId: string) {
     return wrap(() => one<{ role: string }>(this.db, 'SELECT role FROM org_members WHERE org_id = ? AND user_id = ?', orgId, userId)?.role ?? null);
@@ -115,31 +140,56 @@ export class SqliteStore implements Store {
   listOrgMembers(orgId: string) {
     return wrap(() => all<MemberView>(this.db, 'SELECT u.id AS user_id, u.email, u.display_name, m.role, m.created_at FROM org_members m JOIN users u ON u.id = m.user_id WHERE m.org_id = ? ORDER BY u.display_name', orgId));
   }
-  setOrgMemberRole(orgId: string, userId: string, expectedRole: string, role: string) {
+  setOrgMemberRole(orgId: string, userId: string, expectedRole: string, role: string, fx?: Effects) {
     return this.changeMembership({ table: 'org_members', key: 'org_id' }, orgId, userId, expectedRole, role, () => {
       run(this.db, 'UPDATE org_members SET role = ? WHERE org_id = ? AND user_id = ?', role, orgId, userId);
-    });
+    }, fx);
   }
-  removeOrgMember(orgId: string, userId: string, expectedRole: string) {
-    return this.changeMembership({ table: 'org_members', key: 'org_id' }, orgId, userId, expectedRole, null, () => {
+  removeOrgMember(orgId: string, userId: string, expectedRole: string, opts: { now: string; transferTo?: string }, fx?: (removal: OrgRemoval) => Effects) {
+    const refused = (result: OrgRemoval['result'], projects: OrgRemoval['projects'] = []): OrgRemoval => ({ result, projects, revokedInvitations: 0 });
+    return wrap(() => tx(this.db, () => {
+      const roleOf = (id: string) => one<{ role: string }>(this.db, 'SELECT role FROM org_members WHERE org_id = ? AND user_id = ?', orgId, id)?.role;
+      if (roleOf(userId) !== expectedRole) return refused('stale');
+      if (expectedRole === 'owner' && Number(one<{ c: number }>(this.db, "SELECT COUNT(*) AS c FROM org_members WHERE org_id = ? AND role = 'owner'", orgId)!.c) <= 1) return refused('last_owner');
+      const projects = all<{ id: string; name: string }>(
+        this.db,
+        `SELECT p.id, p.name FROM projects p JOIN project_members m ON m.project_id = p.id AND m.user_id = ? AND m.role = 'owner'
+         WHERE p.org_id = ? AND NOT EXISTS (SELECT 1 FROM project_members o WHERE o.project_id = p.id AND o.role = 'owner' AND o.user_id <> m.user_id) ORDER BY p.id`,
+        userId, orgId,
+      ).map((p) => ({ ...p }));
+      if (projects.length) {
+        if (!opts.transferTo) return refused('sole_project_owner', projects);
+        if (roleOf(opts.transferTo) !== 'owner') return refused('stale');
+        for (const p of projects) {
+          run(this.db, "INSERT INTO project_members (project_id, user_id, role, created_at) VALUES (?, ?, 'owner', ?) ON CONFLICT (project_id, user_id) DO UPDATE SET role = 'owner'", p.id, opts.transferTo, opts.now);
+        }
+      }
+      const revoked = run(this.db, "UPDATE invitations SET status = 'revoked' WHERE org_id = ? AND status = 'pending' AND (invited_by = ? OR email = (SELECT email FROM users WHERE id = ?))", orgId, userId, userId);
       run(this.db, 'DELETE FROM project_members WHERE user_id = ? AND project_id IN (SELECT id FROM projects WHERE org_id = ?)', userId, orgId);
       run(this.db, 'DELETE FROM org_members WHERE org_id = ? AND user_id = ?', orgId, userId);
-    });
+      const removal: OrgRemoval = { result: 'ok', projects, revokedInvitations: Number(revoked.changes) };
+      this.apply(fx?.(removal));
+      return removal;
+    }));
   }
   isEmailOrgMember(orgId: string, email: string) {
     return wrap(() => !!one(this.db, 'SELECT 1 FROM org_members m JOIN users u ON u.id = m.user_id WHERE m.org_id = ? AND u.email = ?', orgId, email));
   }
 
   // ---- invitations
-  pendingInvitationExists(orgId: string, email: string, projectId: string | null, now: string) {
-    return wrap(() => !!one(this.db, "SELECT 1 FROM invitations WHERE org_id = ? AND email = ? AND status = 'pending' AND expires_at > ? AND COALESCE(project_id,'') = ?", orgId, email, now, projectId ?? ''));
+  insertInvitation(i: InvitationRow, fx?: Effects) {
+    return this.change<'ok' | 'duplicate' | 'inviter_left'>(() => {
+      if (!this.isOrgMember(i.org_id, i.invited_by)) return 'inviter_left';
+      if (one(this.db, "SELECT 1 FROM invitations WHERE org_id = ? AND email = ? AND project_id IS ? AND status = 'pending' AND expires_at > ?", i.org_id, i.email, i.project_id, i.created_at)) return 'duplicate';
+      insert(this.db, 'invitations', { ...i });
+      return 'ok';
+    }, fx, (r) => r === 'ok');
   }
-  insertInvitation(i: InvitationRow) { return wrap(() => insert(this.db, 'invitations', { ...i })); }
   getInvitation(id: string) { return wrap(() => one<InvitationRow>(this.db, 'SELECT * FROM invitations WHERE id = ?', id) ?? null); }
   getInvitationByTokenHash(hash: string) { return wrap(() => one<InvitationRow>(this.db, 'SELECT * FROM invitations WHERE token_hash = ?', hash) ?? null); }
   listOrgInvitations(orgId: string) { return wrap(() => all<InvitationRow>(this.db, 'SELECT * FROM invitations WHERE org_id = ? ORDER BY created_at DESC', orgId)); }
-  revokePendingInvitation(id: string, orgId: string) {
-    return wrap(() => Number(run(this.db, "UPDATE invitations SET status = 'revoked' WHERE id = ? AND org_id = ? AND status = 'pending'", id, orgId).changes) > 0);
+  revokePendingInvitation(id: string, orgId: string, fx?: Effects) {
+    return this.change(() => this.update("UPDATE invitations SET status = 'revoked' WHERE id = ? AND org_id = ? AND status = 'pending'", id, orgId), fx, Boolean);
   }
   listPendingInvitationsForEmail(email: string, now: string) {
     return wrap(() => all<InvitationRow & { org_name: string }>(
@@ -149,8 +199,8 @@ export class SqliteStore implements Store {
       email, now,
     ));
   }
-  acceptInvitation(inv: InvitationRow, userId: string, now: string) {
-    return wrap(() => tx(this.db, () => {
+  acceptInvitation(inv: InvitationRow, userId: string, now: string, fx?: Effects) {
+    return this.change(() => {
       const claimed = run(this.db, "UPDATE invitations SET status = 'accepted', accepted_by = ?, accepted_at = ? WHERE id = ? AND status = 'pending' AND expires_at > ?", userId, now, inv.id, now);
       if (Number(claimed.changes) === 0) return false;
       insert(this.db, 'org_members', { org_id: inv.org_id, user_id: userId, role: inv.org_role, created_at: now }, true);
@@ -158,7 +208,7 @@ export class SqliteStore implements Store {
         insert(this.db, 'project_members', { project_id: inv.project_id, user_id: userId, role: inv.project_role, created_at: now }, true);
       }
       return true;
-    }));
+    }, fx, Boolean);
   }
 
   // ---- projects
@@ -177,17 +227,19 @@ export class SqliteStore implements Store {
   }
   getProject(id: string) { return wrap(() => one<ProjectRow>(this.db, 'SELECT * FROM projects WHERE id = ?', id) ?? null); }
   projectSlugExists(orgId: string, slug: string) { return wrap(() => !!one(this.db, 'SELECT 1 FROM projects WHERE org_id = ? AND slug = ?', orgId, slug)); }
-  createProjectWithOwner(p: ProjectRow, ownerUserId: string, now: string) {
-    return wrap(() => tx(this.db, () => {
+  createProjectWithOwner(p: ProjectRow, ownerUserId: string, now: string, fx?: Effects) {
+    return this.change(() => {
+      if (!this.isOrgMember(p.org_id, ownerUserId)) return false;
       insert(this.db, 'projects', { ...p });
       insert(this.db, 'project_members', { project_id: p.id, user_id: ownerUserId, role: 'owner', created_at: now });
-    }));
+      return true;
+    }, fx, Boolean);
   }
-  updateProject(id: string, name: string, description: string, expectedVersion: number, now: string) {
-    return wrap(() => Number(run(this.db, 'UPDATE projects SET name = ?, description = ?, version = version + 1, updated_at = ? WHERE id = ? AND version = ?', name, description, now, id, expectedVersion).changes) > 0);
+  updateProject(id: string, name: string, description: string, expectedVersion: number, now: string, fx?: Effects) {
+    return this.change(() => this.update('UPDATE projects SET name = ?, description = ?, version = version + 1, updated_at = ? WHERE id = ? AND version = ?', name, description, now, id, expectedVersion), fx, Boolean);
   }
-  setProjectStatus(id: string, status: string, now: string) {
-    return wrap(() => { run(this.db, 'UPDATE projects SET status = ?, version = version + 1, updated_at = ? WHERE id = ?', status, now, id); });
+  setProjectStatus(id: string, status: string, now: string, fx?: Effects) {
+    return this.change(() => { run(this.db, 'UPDATE projects SET status = ?, version = version + 1, updated_at = ? WHERE id = ?', status, now, id); }, fx);
   }
   getProjectRole(projectId: string, userId: string) {
     return wrap(() => one<{ role: string }>(this.db, 'SELECT role FROM project_members WHERE project_id = ? AND user_id = ?', projectId, userId)?.role ?? null);
@@ -195,18 +247,22 @@ export class SqliteStore implements Store {
   listProjectMembers(projectId: string) {
     return wrap(() => all<MemberView>(this.db, 'SELECT u.id AS user_id, u.email, u.display_name, pm.role, pm.created_at FROM project_members pm JOIN users u ON u.id = pm.user_id WHERE pm.project_id = ? ORDER BY u.display_name', projectId));
   }
-  addProjectMember(projectId: string, userId: string, role: string, now: string) {
-    return wrap(() => insert(this.db, 'project_members', { project_id: projectId, user_id: userId, role, created_at: now }));
+  addProjectMember(orgId: string, projectId: string, userId: string, role: string, now: string, fx?: Effects) {
+    return this.change(() => {
+      if (!this.isOrgMember(orgId, userId)) return false;
+      insert(this.db, 'project_members', { project_id: projectId, user_id: userId, role, created_at: now });
+      return true;
+    }, fx, Boolean);
   }
-  setProjectMemberRole(projectId: string, userId: string, expectedRole: string, role: string) {
+  setProjectMemberRole(projectId: string, userId: string, expectedRole: string, role: string, fx?: Effects) {
     return this.changeMembership({ table: 'project_members', key: 'project_id' }, projectId, userId, expectedRole, role, () => {
       run(this.db, 'UPDATE project_members SET role = ? WHERE project_id = ? AND user_id = ?', role, projectId, userId);
-    });
+    }, fx);
   }
-  removeProjectMember(projectId: string, userId: string, expectedRole: string) {
+  removeProjectMember(projectId: string, userId: string, expectedRole: string, fx?: Effects) {
     return this.changeMembership({ table: 'project_members', key: 'project_id' }, projectId, userId, expectedRole, null, () => {
       run(this.db, 'DELETE FROM project_members WHERE project_id = ? AND user_id = ?', projectId, userId);
-    });
+    }, fx);
   }
 
   // ---- audit
@@ -242,7 +298,6 @@ export class SqliteStore implements Store {
   }
 
   // ---- notifications
-  insertNotification(n: NotificationRow) { return wrap(() => insert(this.db, 'notifications', { ...n })); }
   listNotifications(userId: string, unreadOnly: boolean, limit: number) {
     return wrap(() => all<NotificationRow>(this.db, `SELECT * FROM notifications WHERE user_id = ? ${unreadOnly ? 'AND read_at IS NULL' : ''} ORDER BY created_at DESC, rowid DESC LIMIT ?`, userId, limit));
   }
@@ -288,7 +343,32 @@ export class SqliteStore implements Store {
   getIdempotency(userId: string, key: string) {
     return wrap(() => one<IdempotencyRow>(this.db, 'SELECT * FROM idempotency_keys WHERE user_id = ? AND idem_key = ?', userId, key) ?? null);
   }
-  putIdempotency(r: IdempotencyRow) { return wrap(() => insert(this.db, 'idempotency_keys', { ...r }, true)); }
+  reserveIdempotency(r: IdempotencyRow, staleBefore: string) {
+    return wrap(() => tx(this.db, () => {
+      run(this.db, 'DELETE FROM idempotency_keys WHERE user_id = ? AND idem_key = ? AND status = 0 AND created_at < ?', r.user_id, r.idem_key, staleBefore);
+      const held = one<IdempotencyRow>(this.db, 'SELECT * FROM idempotency_keys WHERE user_id = ? AND idem_key = ?', r.user_id, r.idem_key);
+      if (!held) insert(this.db, 'idempotency_keys', { ...r });
+      return held ?? null;
+    }));
+  }
+  finishIdempotency(r: IdempotencyRow, status: number, responseJson: string) {
+    return wrap(() => { run(this.db, 'UPDATE idempotency_keys SET status = ?, response_json = ? WHERE user_id = ? AND idem_key = ? AND status = 0 AND created_at = ?', status, responseJson, r.user_id, r.idem_key, r.created_at); });
+  }
+  releaseIdempotency(r: IdempotencyRow) {
+    return wrap(() => { run(this.db, 'DELETE FROM idempotency_keys WHERE user_id = ? AND idem_key = ? AND status = 0 AND created_at = ?', r.user_id, r.idem_key, r.created_at); });
+  }
+
+  purgeExpired(now: Date) {
+    return wrap(() => {
+      const purge = (table: string, column: string, kind: Parameters<typeof retentionCutoff>[1]) =>
+        Number(run(this.db, `DELETE FROM ${table} WHERE ${column} < ?`, retentionCutoff(now, kind)).changes);
+      return {
+        requestLog: purge('request_log', 'occurred_at', 'requestLog'),
+        idempotencyKeys: purge('idempotency_keys', 'created_at', 'idempotencyKeys'),
+        auditEvents: purge('audit_events', 'occurred_at', 'auditEvents'),
+      };
+    });
+  }
 
   counts(now: string) {
     return wrap(() => {
@@ -309,6 +389,14 @@ export class SqliteStore implements Store {
       const rows = all<Row>(this.db, `SELECT * FROM ${table}${keys.length ? ' WHERE ' + keys.map((k) => `${k} = ?`).join(' AND ') : ''}`, ...keys.map((k) => where[k]));
       if (table === 'request_log') for (const r of rows) delete r.id;
       return rows;
+    });
+  }
+  rawCount(table: TableName) { return wrap(() => Number(one<{ c: number }>(this.db, `SELECT COUNT(*) AS c FROM ${table}`)!.c)); }
+  rawByKeys(table: TableName, keys: Row[]) {
+    return wrap(() => {
+      if (table === 'request_log') throw new Error('request_log has no key');
+      const sql = `SELECT * FROM ${table} WHERE ${KEYS[table].map((k) => `${k} = ?`).join(' AND ')}`;
+      return keys.flatMap((key) => all<Row>(this.db, sql, ...KEYS[table].map((k) => key[k])));
     });
   }
   bulkInsertRaw(table: TableName, rows: Row[]) {

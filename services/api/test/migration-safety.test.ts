@@ -6,13 +6,17 @@
 import { test } from 'node:test';
 import type { TestContext } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, readdirSync, rmSync } from 'node:fs';
+import { spawnSync } from 'node:child_process';
+import { DatabaseSync } from 'node:sqlite';
+import { fileURLToPath } from 'node:url';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { loadConfig } from '../src/config.ts';
 import { createApp } from '../src/app.ts';
 import { SqliteStore } from '../src/store/sqlite.ts';
 import { migrateSqliteToMongo } from '../src/store/migrate.ts';
+import { TRANSIENT } from '../src/store/migrate.ts';
 import { TABLES } from '../src/store/types.ts';
 import type { Row, Store, TableName } from '../src/store/types.ts';
 import { addOrgMember, createOrg, createProject, makeStore, signUp } from './helpers.ts';
@@ -46,7 +50,7 @@ async function makeTarget(insert?: Insert) {
       const value = Reflect.get(store, key, store);
       if (typeof value !== 'function') return value;
       return (...args: unknown[]) => {
-        if (key !== 'debugFind') writes.push(String(key));
+        if (!['debugFind', 'rawCount', 'rawByKeys'].includes(String(key))) writes.push(String(key));
         if (key === 'bulkInsertRaw' && insert) return insert(args[0] as TableName, args[1] as Row[], store);
         return value.apply(store, args);
       };
@@ -79,7 +83,7 @@ test('a dry run writes nothing, not even collections, and does not claim to have
 test('a target that already holds data is refused before anything is written, in dry runs too', async (t) => {
   const file = await makeSource(t);
   const { target, real, writes } = await makeTarget();
-  // The last table checked, so every earlier table looks empty.
+  // The last table checked, so every earlier table looks empty. It is refused although it is not copied by default.
   await real.bulkInsertRaw('idempotency_keys', [{ user_id: 'x', idem_key: 'k', method: 'POST', path: '/', request_hash: 'h', status: 201, response_json: '{}', created_at: '2026-01-01T00:00:00.000Z' }]);
   for (const dryRun of [true, false]) await assert.rejects(migrateSqliteToMongo(file, target, { dryRun }), /not empty/);
   assert.deepEqual(writes, []);
@@ -134,7 +138,91 @@ test('identical request-log rows are all copied', async (t) => {
   await src.close();
   const { target, real } = await makeTarget();
   await real.bulkInsertRaw('request_log', [twin]);
-  const report = await migrateSqliteToMongo(file, target, { resume: true });
+  const report = await migrateSqliteToMongo(file, target, { resume: true, includeTransient: true });
   assert.equal(report.ok, true);
   assert.equal((await real.debugFind('request_log', { request_id: 'same-request' })).length, 2);
+});
+
+test('sessions, request logs and idempotency records are copied only when asked for', async (t) => {
+  const file = await makeSource(t);
+  const first = await makeTarget();
+  const report = await migrateSqliteToMongo(file, first.target);
+  assert.equal(report.ok, true);
+  assert.deepEqual(report.excluded.map((x) => x.table), [...TRANSIENT]);
+  assert.ok(report.excluded.find((x) => x.table === 'sessions')!.source >= 3, 'what is left out is reported');
+  for (const table of TRANSIENT) assert.equal((await first.real.debugFind(table)).length, 0, table);
+
+  const second = await makeTarget();
+  const all = await migrateSqliteToMongo(file, second.target, { includeTransient: true });
+  assert.deepEqual([all.ok, all.excluded, all.tables.length], [true, [], TABLES.length]);
+  assert.ok((await second.real.debugFind('sessions')).length >= 3);
+});
+
+test('resume refuses a target that is already in use', async (t) => {
+  const file = await makeSource(t);
+  const { target, real, writes } = await makeTarget(dropDuring('audit_events'));
+  await assert.rejects(migrateSqliteToMongo(file, target), /connection lost/);
+  await real.insertRequestLog({ request_id: 'live', occurred_at: '2026-01-01T00:00:00.000Z', method: 'GET', route: '/', path: '/', status: 200, duration_ms: 1, user_id: null, error_code: null, ip: null });
+  writes.length = 0;
+  await assert.rejects(migrateSqliteToMongo(file, target, { resume: true }), /already be in use/);
+  assert.deepEqual(writes, []);
+});
+
+test('a source with broken references is refused; other oddities are reported', async (t) => {
+  const file = await makeSource(t);
+  const db = new DatabaseSync(file);
+  db.exec("DELETE FROM org_members WHERE role = 'member'"); // leaves their project membership behind
+  const odd = await makeTarget();
+  assert.match((await migrateSqliteToMongo(file, odd.target, { dryRun: true })).warnings.join(), /1 project membership/);
+  db.exec("PRAGMA foreign_keys = OFF; DELETE FROM users WHERE email = 'owner@arunga.test'");
+  db.close();
+  await assert.rejects(migrateSqliteToMongo(file, odd.target), /refer to missing records .*org_members → users/);
+  assert.deepEqual(odd.writes, []);
+});
+
+test('a write to the source during the migration makes it fail', async (t) => {
+  const file = await makeSource(t);
+  let written = false;
+  const { target } = await makeTarget(async (table, rows, real) => {
+    if (!written) {
+      written = true;
+      const db = new DatabaseSync(file);
+      db.exec("UPDATE users SET display_name = 'Changed meanwhile'");
+      db.close();
+    }
+    return real.bulkInsertRaw(table, rows);
+  });
+  const report = await migrateSqliteToMongo(file, target);
+  assert.equal(report.ok, false);
+  assert.match(report.warnings.join(), /changed during the migration/);
+});
+
+test('batches of any size give the same checksums, and every table is copied in full', async (t) => {
+  const file = await makeSource(t);
+  const sums = [];
+  for (const batchSize of [1, 3, 500]) {
+    const report = await migrateSqliteToMongo(file, (await makeTarget()).target, { batchSize });
+    assert.equal(report.ok, true);
+    sums.push(report.tables.map((x) => [x.table, x.source, x.sha256]));
+  }
+  assert.deepEqual(sums[0], sums[1]);
+  assert.deepEqual(sums[1], sums[2]);
+});
+
+test('the command refuses to write unless the target database is named twice', async (t) => {
+  const file = await makeSource(t);
+  const dir = mkdtempSync(join(tmpdir(), 'ads-migrate-cli-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const script = fileURLToPath(new URL('../scripts/migrate-sqlite-to-mongo.ts', import.meta.url));
+  // The address is unreachable: reaching it at all would fail differently (exit code 1).
+  const run = (db: string | undefined, ...args: string[]) => spawnSync(process.execPath, [script, file, ...args], {
+    cwd: dir, encoding: 'utf8', timeout: 60_000, env: { ...process.env, MONGODB_URI: 'mongodb://127.0.0.1:1', MONGODB_DB_NAME: db },
+  });
+  assert.equal(run(undefined, '--dry-run').status, 2, 'no default database');
+  assert.equal(run('studio').status, 2);
+  const wrong = run('studio', '--target=studio_test');
+  assert.equal(wrong.status, 2);
+  assert.match(wrong.stderr, /--target=studio;/);
+  assert.equal(run('studio', '--target=studio', '--dryrun').status, 2, 'unknown option');
+  assert.deepEqual(readdirSync(dir), []);
 });

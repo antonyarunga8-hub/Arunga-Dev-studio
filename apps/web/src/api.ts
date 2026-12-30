@@ -25,6 +25,12 @@ export class ApiError extends Error {
 let csrfToken: string | null = null;
 export const setCsrf = (t: string | null) => { csrfToken = t; };
 
+let onSessionLost: () => void = () => {};
+/** Called when a request shows that the session has ended (expired, revoked or suspended). */
+export const setSessionLostHandler = (fn: () => void) => { onSessionLost = fn; };
+// Here a 401 means a wrong password, not a lost session.
+const PASSWORD_CHECKS = ['/auth/login', '/auth/password'];
+
 export async function api<T = unknown>(method: string, path: string, body?: unknown, headers: Record<string, string> = {}): Promise<T> {
   const h: Record<string, string> = { Accept: 'application/json', ...headers };
   if (body !== undefined) h['Content-Type'] = 'application/json';
@@ -37,6 +43,7 @@ export async function api<T = unknown>(method: string, path: string, body?: unkn
   }
   if (res.status === 204) return undefined as T;
   const json = await res.json().catch(() => null);
+  if (res.status === 401 && !PASSWORD_CHECKS.includes(path)) onSessionLost();
   if (!res.ok) throw new ApiError(res.status, json?.error ?? { code: 'UNKNOWN', message: `HTTP ${res.status}` });
   return json as T;
 }

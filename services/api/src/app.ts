@@ -19,6 +19,7 @@ import { buildOpenApi } from './openapi.ts';
 export function createApp(store: Store, config: Config) {
   const services: Services = { store, config, log: createLogger(config.logLevel) };
   const app = express();
+  app.locals.log = services.log;
   app.disable('x-powered-by');
   app.set('trust proxy', config.trustProxy > 0 ? config.trustProxy : false);
 

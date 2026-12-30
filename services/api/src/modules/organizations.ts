@@ -8,8 +8,8 @@ import { AppError, assertMembershipChanged, conflict, forbidden, invalid, notFou
 import { route } from '../lib/route.ts';
 import { SLUG_RE, slugify } from '../lib/slug.ts';
 import { requireOrg, requireProject } from './access.ts';
-import { audit, auditRowToJson } from './audit.ts';
-import { notify } from './users.ts';
+import { audit, auditRow, auditRowToJson } from './audit.ts';
+import { notificationRow } from './users.ts';
 
 const INVITE_TTL_DAYS = 7;
 
@@ -63,12 +63,12 @@ export function organizationsRouter(s: Services): Router {
         await db.createOrgWithOwner(
           { id, name: body.name, slug, status: 'active', created_by: req.ctx.user!.id, created_at: now, updated_at: now, version: 1 },
           req.ctx.user!.id, now,
+          { audit: [auditRow(req, { action: 'org.create', orgId: id, targetType: 'organization', targetId: id, metadata: { name: body.name, slug } })] },
         );
       } catch (err) {
         if (err instanceof DuplicateKeyError) throw conflict('Organization slug is already taken', { field: 'slug' });
         throw err;
       }
-      await audit(db, req, { action: 'org.create', orgId: id, targetType: 'organization', targetId: id, metadata: { name: body.name, slug } });
       res.status(201).json({ organization: orgJson((await db.getOrg(id))!, 'owner') });
     },
   });
@@ -88,9 +88,10 @@ export function organizationsRouter(s: Services): Router {
     body: z.object({ name: z.string().trim().min(2).max(80), version: z.number().int().positive() }).strict(),
     handler: async (req, res, { body }) => {
       const a = await requireOrg(db, req, String(req.params.orgId), 'org.update');
-      const changed = await db.updateOrgName(a.org.id, body.name, body.version, nowIso());
+      const changed = await db.updateOrgName(a.org.id, body.name, body.version, nowIso(), {
+        audit: [auditRow(req, { action: 'org.update', orgId: a.org.id, targetType: 'organization', targetId: a.org.id, metadata: { name: body.name } })],
+      });
       if (!changed) throw new AppError(409, 'VERSION_CONFLICT', 'Organization was modified by someone else; reload and retry');
-      await audit(db, req, { action: 'org.update', orgId: a.org.id, targetType: 'organization', targetId: a.org.id, metadata: { name: body.name } });
       res.json({ organization: orgJson((await db.getOrg(a.org.id))!, a.role) });
     },
   });
@@ -115,17 +116,21 @@ export function organizationsRouter(s: Services): Router {
       const targetRole = await db.getOrgRole(a.org.id, targetId);
       if (!targetRole) throw notFound('Member');
       if ((body.role === 'owner' || targetRole === 'owner') && a.role !== 'owner') throw forbidden('org.owner');
-      assertMembershipChanged(await db.setOrgMemberRole(a.org.id, targetId, targetRole, body.role), 'An organization');
-      await audit(db, req, { action: 'org.member.role_change', orgId: a.org.id, targetType: 'user', targetId, metadata: { from: targetRole, to: body.role } });
-      await notify(db, targetId, { kind: 'org.role_changed', title: `Your role in ${a.org.name} is now ${body.role}`, orgId: a.org.id });
+      assertMembershipChanged(await db.setOrgMemberRole(a.org.id, targetId, targetRole, body.role, {
+        audit: [auditRow(req, { action: 'org.member.role_change', orgId: a.org.id, targetType: 'user', targetId, metadata: { from: targetRole, to: body.role } })],
+        notify: [notificationRow(targetId, { kind: 'org.role_changed', title: `Your role in ${a.org.name} is now ${body.role}`, orgId: a.org.id })],
+      }), 'An organization');
       res.json({ userId: targetId, role: body.role });
     },
   });
 
   route(r, P, db, {
     method: 'delete', path: '/organizations/:orgId/members/:userId', tag: 'Organizations', auth: 'session', permission: 'org.member.manage',
-    summary: 'Remove a member (also removes their project memberships in this org)', audit: ['org.member.remove'],
-    handler: async (req, res) => {
+    summary: 'Remove a member, their project memberships and their pending invitations. Refused while they are the only owner of a project, unless an organization owner takes those projects over with transferProjects=true',
+    audit: ['org.member.remove', 'project.ownership.transfer'],
+    query: z.object({ transferProjects: z.enum(['true', 'false']).default('false') }),
+    responses: { 204: 'Removed', 409: 'Last owner, only owner of a project, or changed meanwhile' },
+    handler: async (req, res, { query }) => {
       const orgId = String(req.params.orgId);
       const targetId = String(req.params.userId);
       const isSelf = targetId === req.ctx.user!.id;
@@ -133,8 +138,23 @@ export function organizationsRouter(s: Services): Router {
       const targetRole = await db.getOrgRole(orgId, targetId);
       if (!targetRole) throw notFound('Member');
       if (targetRole === 'owner' && !isSelf && a.role !== 'owner') throw forbidden('org.owner');
-      assertMembershipChanged(await db.removeOrgMember(orgId, targetId, targetRole), 'An organization');
-      await audit(db, req, { action: 'org.member.remove', orgId, targetType: 'user', targetId, metadata: { self: isSelf } });
+      const transfer = query.transferProjects === 'true';
+      if (transfer && isSelf) throw invalid('Transfer ownership on each project before leaving the organization');
+      if (transfer && a.role !== 'owner') throw forbidden('org.owner');
+      const me = req.ctx.user!.id;
+      const removal = await db.removeOrgMember(orgId, targetId, targetRole, { now: nowIso(), transferTo: transfer ? me : undefined }, (done) => ({
+        audit: [
+          auditRow(req, { action: 'org.member.remove', orgId, targetType: 'user', targetId, metadata: { self: isSelf, revokedInvitations: done.revokedInvitations } }),
+          ...done.projects.map((p) => auditRow(req, {
+            action: 'project.ownership.transfer', orgId, projectId: p.id, targetType: 'project', targetId: p.id, metadata: { from: targetId, to: me, reason: 'org_member_removed' },
+          })),
+        ],
+      }));
+      if (removal.result === 'sole_project_owner') {
+        const names = removal.projects.slice(0, 5).map((p) => p.name).join(', ') + (removal.projects.length > 5 ? ` and ${removal.projects.length - 5} more` : '');
+        throw conflict(`This member is the only owner of: ${names}. Transfer ownership first`, { reason: 'sole_project_owner', projects: removal.projects });
+      }
+      assertMembershipChanged(removal.result, 'An organization');
       res.status(204).end();
     },
   });
@@ -162,26 +182,24 @@ export function organizationsRouter(s: Services): Router {
       }
       const existingMember = await db.isEmailOrgMember(orgId, body.email);
       if (existingMember && !body.projectId) throw conflict('That person is already a member of this organization');
-      if (await db.pendingInvitationExists(orgId, body.email, body.projectId ?? null, nowIso())) {
-        throw conflict('A pending invitation already exists for this email');
-      }
       const token = newToken();
       const id = newId();
       const now = new Date();
-      await db.insertInvitation({
+      const invitee = await db.getUserByEmail(body.email);
+      const created = await db.insertInvitation({
         id, org_id: orgId, project_id: body.projectId ?? null, email: body.email, org_role: body.orgRole,
         project_role: body.projectRole ?? null, token_hash: sha256(token), status: 'pending', invited_by: req.ctx.user!.id,
         created_at: now.toISOString(), expires_at: new Date(now.getTime() + INVITE_TTL_DAYS * 86_400_000).toISOString(),
         accepted_by: null, accepted_at: null,
-      });
-      const invitee = await db.getUserByEmail(body.email);
-      if (invitee) {
-        await notify(db, invitee.id, {
+      }, {
+        audit: [auditRow(req, { action: 'invitation.create', orgId, projectId: body.projectId, targetType: 'invitation', targetId: id, metadata: { email: body.email, orgRole: body.orgRole, projectRole: body.projectRole } })],
+        notify: invitee ? [notificationRow(invitee.id, {
           kind: 'invitation.received', title: `You were invited to ${a.org.name}`,
           body: `Role: ${body.orgRole}${body.projectRole ? `, project role: ${body.projectRole}` : ''}`, orgId,
-        });
-      }
-      await audit(db, req, { action: 'invitation.create', orgId, projectId: body.projectId, targetType: 'invitation', targetId: id, metadata: { email: body.email, orgRole: body.orgRole, projectRole: body.projectRole } });
+        })] : [],
+      });
+      if (created === 'duplicate') throw conflict('A pending invitation already exists for this email');
+      if (created === 'inviter_left') throw notFound('Organization');
       res.status(201).json({
         invitation: inviteJson((await db.getInvitation(id))!),
         acceptToken: token,
@@ -204,9 +222,10 @@ export function organizationsRouter(s: Services): Router {
     summary: 'Revoke a pending invitation', audit: ['invitation.revoke'],
     handler: async (req, res) => {
       const a = await requireOrg(db, req, String(req.params.orgId), 'org.invite');
-      const revoked = await db.revokePendingInvitation(String(req.params.invitationId), a.org.id);
+      const revoked = await db.revokePendingInvitation(String(req.params.invitationId), a.org.id, {
+        audit: [auditRow(req, { action: 'invitation.revoke', orgId: a.org.id, targetType: 'invitation', targetId: String(req.params.invitationId) })],
+      });
       if (!revoked) throw notFound('Pending invitation');
-      await audit(db, req, { action: 'invitation.revoke', orgId: a.org.id, targetType: 'invitation', targetId: String(req.params.invitationId) });
       res.status(204).end();
     },
   });
@@ -234,9 +253,11 @@ export function organizationsRouter(s: Services): Router {
       }
       // Adds only memberships that do not exist yet: an invitation never changes an
       // existing org or project role (prevents an owner being silently downgraded).
-      if (!(await db.acceptInvitation(inv, me.id, nowIso()))) throw notFound('Valid invitation');
-      await audit(db, req, { action: 'invitation.accept', orgId: inv.org_id, projectId: inv.project_id, targetType: 'invitation', targetId: inv.id });
-      await notify(db, inv.invited_by, { kind: 'invitation.accepted', title: `${me.displayName} accepted your invitation`, orgId: inv.org_id, projectId: inv.project_id });
+      const accepted = await db.acceptInvitation(inv, me.id, nowIso(), {
+        audit: [auditRow(req, { action: 'invitation.accept', orgId: inv.org_id, projectId: inv.project_id, targetType: 'invitation', targetId: inv.id })],
+        notify: [notificationRow(inv.invited_by, { kind: 'invitation.accepted', title: `${me.displayName} accepted your invitation`, orgId: inv.org_id, projectId: inv.project_id })],
+      });
+      if (!accepted) throw notFound('Valid invitation');
       res.json({ orgId: inv.org_id, projectId: inv.project_id });
     },
   });

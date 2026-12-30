@@ -10,6 +10,7 @@ export type ErrorCode =
   | 'CSRF_FAILED'
   | 'ORIGIN_REJECTED'
   | 'PAYLOAD_TOO_LARGE'
+  | 'UNAVAILABLE'
   | 'INTERNAL';
 
 export class AppError extends Error {

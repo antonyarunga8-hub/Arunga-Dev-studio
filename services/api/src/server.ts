@@ -29,6 +29,14 @@ const server = app.listen(config.port, () => {
   });
 });
 
+// Retention (RETENTION_DAYS): at start, then every six hours.
+const purge = () => store.purgeExpired(new Date()).then(
+  (deleted) => services.log.info('retention_purge', deleted),
+  (err) => services.log.error('retention_purge_failed', { err: String(err) }),
+);
+void purge();
+setInterval(purge, 6 * 3_600_000).unref();
+
 function shutdown(signal: string) {
   services.log.info('api_stopping', { signal });
   server.close(() => {

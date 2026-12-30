@@ -4,27 +4,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createApp } from '../src/app.ts';
 import type { Store } from '../src/store/types.ts';
-import { addOrgMember, createOrg, createProject, makeApp, signUp } from './helpers.ts';
-
-/**
- * The same store, but every call first yields to the event loop, as a networked
- * database does. Without this, in-process SQLite hides check-then-act races.
- * `afterCall` runs once a call has finished, before its caller sees the result.
- */
-function overlapping(store: Store, afterCall?: (method: string) => Promise<void>): Store {
-  return new Proxy(store, {
-    get(target, key) {
-      const value = Reflect.get(target, key, target);
-      if (typeof value !== 'function') return value;
-      return async (...args: unknown[]) => {
-        await new Promise((r) => setTimeout(r, 5));
-        const out = await value.apply(target, args);
-        await afterCall?.(String(key));
-        return out;
-      };
-    },
-  });
-}
+import { addOrgMember, createOrg, createProject, makeApp, overlapping, signUp } from './helpers.ts';
 
 async function makeOverlappingApp(afterCall?: (method: string) => Promise<void>) {
   const { store, config } = await makeApp();
@@ -131,8 +111,6 @@ test('the invitation token is returned once and never stored, including in idemp
   assert.equal(first.status, 201);
   assert.ok(first.body.acceptToken);
 
-  // The replay record is written alongside the response, so wait for it.
-  for (let i = 0; i < 100 && !(await store.getIdempotency(owner.id, 'invite-1')); i++) await new Promise((r) => setTimeout(r, 20));
   const record = await store.getIdempotency(owner.id, 'invite-1');
   assert.ok(record);
   assert.ok(!record.response_json.includes(first.body.acceptToken));

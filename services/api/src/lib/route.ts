@@ -3,8 +3,10 @@ import { z } from 'zod';
 import { AppError } from './errors.ts';
 import type { Store } from '../store/types.ts';
 import { sha256, nowIso } from './crypto.ts';
+import type { Logger } from './logger.ts';
 
-export type AuthMode = 'public' | 'session' | 'platform';
+/** 'platform': any platform role. 'platform_admin': administrators only. */
+export type AuthMode = 'public' | 'session' | 'platform' | 'platform_admin';
 
 export interface RouteDef<B extends z.ZodType, Q extends z.ZodType> {
   method: 'get' | 'post' | 'patch' | 'delete';
@@ -66,6 +68,7 @@ export function route<B extends z.ZodType = z.ZodUnknown, Q extends z.ZodType = 
     const ctx = req.ctx;
     if (def.auth !== 'public' && !ctx.user) throw new AppError(401, 'UNAUTHENTICATED', 'Authentication required');
     if (def.auth === 'platform' && !ctx.user?.platformRole) throw new AppError(403, 'FORBIDDEN', 'Platform role required');
+    if (def.auth === 'platform_admin' && ctx.user?.platformRole !== 'platform_admin') throw new AppError(403, 'FORBIDDEN', 'Platform administrator role required');
     if (def.auth !== 'public' && UNSAFE.has(def.method) && ctx.authVia === 'cookie') {
       const sent = req.get('x-csrf-token');
       if (!sent || sent !== ctx.csrfToken) throw new AppError(403, 'CSRF_FAILED', 'Missing or invalid CSRF token');
@@ -84,37 +87,56 @@ export function route<B extends z.ZodType = z.ZodUnknown, Q extends z.ZodType = 
       query = parsed.data;
     }
 
+    const input = { body: body as z.infer<B>, query: query as z.infer<Q> };
     const idemKey = def.idempotent ? req.get('idempotency-key') : undefined;
-    if (idemKey && ctx.user) {
-      if (idemKey.length > 128) throw new AppError(422, 'VALIDATION_FAILED', 'Idempotency-Key too long');
-      const reqHash = sha256(JSON.stringify(body ?? null));
-      const prior = await store.getIdempotency(ctx.user.id, idemKey);
-      if (prior) {
-        if (prior.request_hash !== reqHash || prior.method !== req.method || prior.path !== req.path) {
-          throw new AppError(422, 'IDEMPOTENCY_MISMATCH', 'Idempotency-Key was already used with a different request');
-        }
-        res.set('Idempotent-Replayed', 'true');
-        res.status(Number(prior.status)).json(JSON.parse(prior.response_json));
-        return;
-      }
-      const origJson = res.json.bind(res);
-      let pendingIdem: Promise<void> | null = null;
-      res.on('finish', () => { pendingIdem?.catch(() => { /* replay record is best-effort */ }); });
-      const omit = new Set(def.idempotentOmit);
-      const storable = (payload: unknown) => (omit.size && payload && typeof payload === 'object'
-        ? Object.fromEntries(Object.entries(payload).filter(([k]) => !omit.has(k)))
-        : payload);
-      res.json = (payload: unknown) => {
-        if (res.statusCode < 500) {
-          pendingIdem = store.putIdempotency({
-            user_id: ctx.user!.id, idem_key: idemKey, method: req.method, path: req.path, request_hash: reqHash,
-            status: res.statusCode, response_json: JSON.stringify(storable(payload)), created_at: nowIso(),
-          });
-        }
-        return origJson(payload);
-      };
-    }
-
-    await def.handler(req, res, { body: body as z.infer<B>, query: query as z.infer<Q> });
+    if (idemKey && ctx.user) await runOnce(store, req, res, idemKey, sha256(JSON.stringify(body ?? null)), def.idempotentOmit ?? [], () => def.handler(req, res, input));
+    else await def.handler(req, res, input);
   });
+}
+
+/** A request still marked in progress after this long was cut off by a stopped process. */
+const ABANDONED_AFTER_MS = 5 * 60_000;
+
+/**
+ * Runs a handler at most once per Idempotency-Key. The key is claimed before the
+ * work starts, so an overlapping retry cannot repeat it, and is given back if the
+ * request is refused.
+ */
+async function runOnce(store: Store, req: Request, res: Response, key: string, requestHash: string, omit: string[], handler: () => unknown): Promise<void> {
+  if (key.length > 128) throw new AppError(422, 'VALIDATION_FAILED', 'Idempotency-Key too long');
+  const claim = {
+    user_id: req.ctx.user!.id, idem_key: key, method: req.method, path: req.path, request_hash: requestHash,
+    status: 0, response_json: '', created_at: nowIso(),
+  };
+  const prior = await store.reserveIdempotency(claim, new Date(Date.now() - ABANDONED_AFTER_MS).toISOString());
+  if (prior) {
+    if (prior.request_hash !== requestHash || prior.method !== req.method || prior.path !== req.path) {
+      throw new AppError(422, 'IDEMPOTENCY_MISMATCH', 'Idempotency-Key was already used with a different request');
+    }
+    if (Number(prior.status) === 0) {
+      res.set('Retry-After', '1');
+      throw new AppError(409, 'CONFLICT', 'The first request with this Idempotency-Key is still running; retry shortly');
+    }
+    res.set('Idempotent-Replayed', 'true');
+    res.status(Number(prior.status)).json(JSON.parse(prior.response_json));
+    return;
+  }
+
+  // Hold the response back until its replay record is stored.
+  const send = res.json.bind(res);
+  let payload: unknown;
+  res.json = (value: unknown) => { payload = value; return res; };
+  const logFailure = (err: unknown) => (req.app.locals.log as Logger).error('idempotency_write_failed', { requestId: req.ctx.requestId, err: String(err) });
+  try {
+    await handler();
+  } catch (err) {
+    res.json = send; // the error handler answers
+    await store.releaseIdempotency(claim).catch(logFailure);
+    throw err;
+  }
+  res.json = send;
+  const storable = payload && typeof payload === 'object' ? Object.fromEntries(Object.entries(payload).filter(([k]) => !omit.includes(k))) : payload;
+  // The work is done, so a failure here must not turn the answer into an error.
+  await store.finishIdempotency(claim, res.statusCode, JSON.stringify(storable)).catch(logFailure);
+  send(payload);
 }

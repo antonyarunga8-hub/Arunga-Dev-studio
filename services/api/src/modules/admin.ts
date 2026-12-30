@@ -1,11 +1,15 @@
-// Platform administration (blueprint §22). Read-only, platform-role gated.
-// Shows only metadata already stored without secrets or request bodies.
+// Platform administration (blueprint §22), platform-role gated. Shows only
+// metadata already stored without secrets or request bodies. Support engineers
+// can see health and the request log; audit events and accounts are for
+// administrators. Every read of user activity is audited.
 import { Router } from 'express';
 import { z } from 'zod';
 import type { Services } from '../lib/context.ts';
+import type { UserRow } from '../store/types.ts';
 import { nowIso } from '../lib/crypto.ts';
+import { conflict, notFound } from '../lib/errors.ts';
 import { route } from '../lib/route.ts';
-import { auditRowToJson } from './audit.ts';
+import { audit, auditRow, auditRowToJson } from './audit.ts';
 
 const STARTED_AT = new Date().toISOString();
 
@@ -77,7 +81,7 @@ export function adminRouter(s: Services): Router {
 
   route(r, P, db, {
     method: 'get', path: '/admin/requests', tag: 'Admin', auth: 'platform',
-    summary: 'Search the request log (metadata only, no bodies)',
+    summary: 'Search the request log (metadata only, no bodies)', audit: ['admin.requests.read'],
     query: z.object({
       requestId: z.string().max(64).optional(),
       userId: z.uuid().optional(),
@@ -89,7 +93,8 @@ export function adminRouter(s: Services): Router {
       to: z.iso.datetime().optional(),
       limit: z.coerce.number().int().min(1).max(500).default(100),
     }),
-    handler: async (_req, res, { query }) => {
+    handler: async (req, res, { query }) => {
+      await audit(db, req, { action: 'admin.requests.read', metadata: { filters: query } });
       const b = query.statusClass ? Number(query.statusClass[0]) * 100 : undefined;
       const rows = await db.queryRequestLog({
         requestId: query.requestId, userId: query.userId, routeContains: query.route, method: query.method,
@@ -107,24 +112,27 @@ export function adminRouter(s: Services): Router {
 
   route(r, P, db, {
     method: 'get', path: '/admin/requests/:requestId', tag: 'Admin', auth: 'platform',
-    summary: 'Full lifecycle of one request: log entry plus audit events it produced',
+    summary: 'Full lifecycle of one request: log entry plus, for administrators, the audit events it produced', audit: ['admin.request.read'],
     handler: async (req, res) => {
       const rid = String(req.params.requestId);
       const entries = (await db.queryRequestLog({ requestId: rid, limit: 50 })).reverse();
-      const events = await db.queryAudit({ requestId: rid, limit: 500, ascending: true });
+      const canSeeAudit = req.ctx.user!.platformRole === 'platform_admin';
+      const events = canSeeAudit ? await db.queryAudit({ requestId: rid, limit: 500, ascending: true }) : [];
+      await audit(db, req, { action: 'admin.request.read', targetType: 'request', targetId: rid.slice(0, 64) });
       res.json({
         requestId: rid,
         found: entries.length > 0,
         entries: entries.map((x) => ({ occurredAt: x.occurred_at, method: x.method, route: x.route, status: x.status, durationMs: x.duration_ms, userId: x.user_id, errorCode: x.error_code })),
         auditEvents: events.map(auditRowToJson),
+        auditEventsHidden: !canSeeAudit,
         troubleshooting: entries.map((x) => troubleshoot(String(x.error_code ?? ''), Number(x.status))),
       });
     },
   });
 
   route(r, P, db, {
-    method: 'get', path: '/admin/audit', tag: 'Admin', auth: 'platform',
-    summary: 'Platform-wide audit search',
+    method: 'get', path: '/admin/audit', tag: 'Admin', auth: 'platform_admin',
+    summary: 'Platform-wide audit search', audit: ['admin.audit.read'],
     query: z.object({
       action: z.string().max(80).optional(),
       outcome: z.enum(['success', 'denied', 'failure']).optional(),
@@ -132,11 +140,48 @@ export function adminRouter(s: Services): Router {
       actorUserId: z.uuid().optional(),
       limit: z.coerce.number().int().min(1).max(500).default(100),
     }),
-    handler: async (_req, res, { query }) => {
+    handler: async (req, res, { query }) => {
+      await audit(db, req, { action: 'admin.audit.read', metadata: { filters: query } });
       const rows = await db.queryAudit({ action: query.action, outcome: query.outcome, orgId: query.orgId, actorUserId: query.actorUserId, limit: query.limit });
       res.json({ events: rows.map(auditRowToJson) });
     },
   });
+
+  const accountJson = (u: UserRow) => ({ id: u.id, email: u.email, displayName: u.display_name, status: u.status, platformRole: u.platform_role, createdAt: u.created_at });
+
+  route(r, P, db, {
+    // POST, so that the email address does not end up in URLs and access logs.
+    method: 'post', path: '/admin/users/lookup', tag: 'Admin', auth: 'platform_admin',
+    summary: 'Find an account by its exact email address', audit: ['admin.user.read'],
+    body: z.object({ email: z.email().max(254).transform((v) => v.toLowerCase()) }).strict(),
+    handler: async (req, res, { body }) => {
+      const user = await db.getUserByEmail(body.email);
+      await audit(db, req, { action: 'admin.user.read', targetType: 'user', targetId: user?.id ?? null });
+      if (!user) throw notFound('Account');
+      res.json({ user: accountJson(user) });
+    },
+  });
+
+  for (const [action, from, to] of [['suspend', 'active', 'suspended'], ['reinstate', 'suspended', 'active']] as const) {
+    route(r, P, db, {
+      method: 'post', path: `/admin/users/:userId/${action}`, tag: 'Admin', auth: 'platform_admin',
+      summary: action === 'suspend' ? 'Suspend an account: blocks sign-in and revokes every session' : 'Reinstate a suspended account',
+      audit: [`admin.user.${action}`],
+      body: z.object({ reason: z.string().trim().min(3).max(500) }).strict(),
+      responses: { 200: 'Changed', 409: `The account is not ${from}, is your own, or has a platform role` },
+      handler: async (req, res, { body }) => {
+        const user = await db.getUserById(String(req.params.userId));
+        if (!user) throw notFound('Account');
+        if (user.id === req.ctx.user!.id) throw conflict('You cannot change the status of your own account');
+        if (user.platform_role) throw conflict('Remove the platform role first (grant-role script)');
+        const changed = await db.setUserStatus(user.id, from, to, nowIso(), {
+          audit: [auditRow(req, { action: `admin.user.${action}`, targetType: 'user', targetId: user.id, metadata: { reason: body.reason } })],
+        });
+        if (!changed) throw conflict(`This account is not ${from}`);
+        res.json({ user: accountJson((await db.getUserById(user.id))!) });
+      },
+    });
+  }
 
   return r;
 }
@@ -155,6 +200,7 @@ const GUIDE: Record<string, { classification: string; steps: string[]; retryable
   VALIDATION_FAILED: { classification: 'client/validation', retryable: false, steps: ['Inspect error details returned to the client', 'Compare request against the OpenAPI schema'] },
   VERSION_CONFLICT: { classification: 'concurrency', retryable: true, steps: ['Reload the resource and reapply the change'] },
   RATE_LIMITED: { classification: 'rate_limit', retryable: true, steps: ['Wait for Retry-After', 'Investigate abusive IPs if repeated'] },
+  UNAVAILABLE: { classification: 'server/database', retryable: true, steps: ['Check database readiness (/health/ready)', 'Check the database provider status and network access list'] },
   INTERNAL: { classification: 'server', retryable: true, steps: ['Search server logs for this requestId', 'Check database readiness (/health/ready)', 'Open an incident if repeated'] },
 };
 

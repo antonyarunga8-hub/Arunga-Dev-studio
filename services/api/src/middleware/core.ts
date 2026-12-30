@@ -1,6 +1,7 @@
 import type { NextFunction, Request, Response } from 'express';
 import { randomUUID } from 'node:crypto';
 import { AppError } from '../lib/errors.ts';
+import { isDatabaseUnavailable } from '../store/index.ts';
 import type { Services } from '../lib/context.ts';
 import { sha256, nowIso } from '../lib/crypto.ts';
 import { isPlatformRole } from './roles.ts';
@@ -37,6 +38,8 @@ export function parseCookies(header: string | undefined): Record<string, string>
 /** Resolves the session from the HttpOnly cookie or a bearer token. Never throws for missing auth. */
 export function loadSession({ store }: Services) {
   return async (req: Request, _res: Response, next: NextFunction) => {
+    // Health checks must answer even when the database does not.
+    if (req.path.startsWith('/api/v1/health/')) return next();
     try {
     const auth = req.get('authorization');
     let token: string | undefined;
@@ -139,7 +142,10 @@ export function errorHandler({ log }: Services) {
         : new AppError(400, 'VALIDATION_FAILED', 'Malformed JSON body');
     } else {
       log.error('unhandled_error', { requestId: req.ctx?.requestId, err: err instanceof Error ? err.stack : String(err) });
-      e = new AppError(500, 'INTERNAL', 'Internal server error');
+      if (isDatabaseUnavailable(err)) {
+        res.set('Retry-After', '5');
+        e = new AppError(503, 'UNAVAILABLE', 'The service is temporarily unavailable; try again shortly');
+      } else e = new AppError(500, 'INTERNAL', 'Internal server error');
     }
     res.locals.errorCode = e.code;
     res.status(e.status).json({

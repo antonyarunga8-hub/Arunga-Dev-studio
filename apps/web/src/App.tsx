@@ -1,6 +1,6 @@
 import { createContext, useContext, useEffect, useState } from 'react';
 import type { ReactNode } from 'react';
-import { api, ApiError, setCsrf } from './api.ts';
+import { api, ApiError, setCsrf, setSessionLostHandler } from './api.ts';
 import type { Org, User } from './api.ts';
 import { linkProps, match, navigate, useLocation } from './router.ts';
 import { Loading } from './ui.tsx';
@@ -25,7 +25,7 @@ export function useSession(): Session {
 
 export function App() {
   const loc = useLocation();
-  const [state, setState] = useState<{ status: 'loading' | 'anon' | 'authed' | 'error'; user?: User; orgs?: Org[]; error?: string }>({ status: 'loading' });
+  const [state, setState] = useState<{ status: 'loading' | 'anon' | 'authed' | 'error'; user?: User; orgs?: Org[]; error?: string; expired?: boolean }>({ status: 'loading' });
 
   async function refresh() {
     try {
@@ -39,7 +39,13 @@ export function App() {
       else setState({ status: 'error', error: e instanceof Error ? e.message : String(e) });
     }
   }
-  useEffect(() => { void refresh(); }, []);
+  useEffect(() => {
+    setSessionLostHandler(() => {
+      setCsrf(null);
+      setState((s) => (s.status === 'authed' ? { status: 'anon', expired: true } : s));
+    });
+    void refresh();
+  }, []);
 
   useEffect(() => {
     const reduced = state.user?.settings.reducedMotion;
@@ -55,7 +61,7 @@ export function App() {
       </div>
     );
   }
-  if (state.status === 'anon') return <AuthPage onAuthed={refresh} initialMode={loc.path === '/register' ? 'register' : 'login'} />;
+  if (state.status === 'anon') return <AuthPage expired={state.expired} onAuthed={refresh} initialMode={loc.path === '/register' ? 'register' : 'login'} />;
 
   const session: Session = {
     user: state.user!,
@@ -80,9 +86,9 @@ export function App() {
 function route(path: string): ReactNode {
   let m: Record<string, string> | null;
   if ((m = match('/orgs/:orgId', path))) return <Dashboard orgId={m.orgId} />;
-  if ((m = match('/orgs/:orgId/members', path))) return <OrgMembersPage orgId={m.orgId} />;
-  if ((m = match('/orgs/:orgId/audit', path))) return <OrgAuditPage orgId={m.orgId} />;
-  if ((m = match('/projects/:projectId', path))) return <ProjectPage projectId={m.projectId} />;
+  if ((m = match('/orgs/:orgId/members', path))) return <OrgMembersPage key={m.orgId} orgId={m.orgId} />;
+  if ((m = match('/orgs/:orgId/audit', path))) return <OrgAuditPage key={m.orgId} orgId={m.orgId} />;
+  if ((m = match('/projects/:projectId', path))) return <ProjectPage key={m.projectId} projectId={m.projectId} />;
   if (match('/invite', path)) return <AcceptInvitePage />;
   if (match('/settings', path)) return <SettingsPage />;
   if (match('/notifications', path)) return <NotificationsPage />;

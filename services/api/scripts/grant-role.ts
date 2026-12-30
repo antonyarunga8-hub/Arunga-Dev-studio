@@ -20,12 +20,11 @@ try {
     process.exitCode = 1;
   } else {
     const next = role === 'none' ? null : role;
-    await store.setPlatformRole(user.id, next, nowIso());
-    await store.insertAudit({
+    await store.setPlatformRole(user.id, next, nowIso(), { audit: [{
       id: newId(), occurred_at: nowIso(), actor_user_id: null, org_id: null, project_id: null, action: 'platform.role.change',
       target_type: 'user', target_id: user.id, outcome: 'success', request_id: null, ip: 'cli',
       metadata_json: JSON.stringify({ from: user.platform_role, to: next, via: 'grant-role script' }),
-    });
+    }] });
     console.log(`Platform role for user ${user.id} set to ${next ?? 'none'} (${store.driver}).`);
   }
 } finally {

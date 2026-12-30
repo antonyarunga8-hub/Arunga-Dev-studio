@@ -4,7 +4,7 @@ import { api } from '../api.ts';
 import { navigate } from '../router.ts';
 import { ErrorBox, Field, useAction } from '../ui.tsx';
 
-export function AuthPage({ onAuthed, initialMode }: { onAuthed: () => Promise<void>; initialMode: 'login' | 'register' }) {
+export function AuthPage({ onAuthed, initialMode, expired }: { onAuthed: () => Promise<void>; expired?: boolean; initialMode: 'login' | 'register' }) {
   const [mode, setMode] = useState(initialMode);
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
@@ -38,6 +38,7 @@ export function AuthPage({ onAuthed, initialMode }: { onAuthed: () => Promise<vo
       </section>
       <section className="auth-panel glass">
         <h2>{mode === 'login' ? 'Sign in' : 'Create your account'}</h2>
+        {expired && <div className="alert alert-info" role="status">Your session has ended. Sign in to continue where you were.</div>}
         <form onSubmit={submit} noValidate={false}>
           {mode === 'register' && (
             <Field label="Display name">

@@ -6,8 +6,9 @@ import { AppError, conflict, notFound } from '../lib/errors.ts';
 import { DUMMY_HASH_PROMISE, hashPassword, newId, newToken, nowIso, sha256, verifyPassword } from '../lib/crypto.ts';
 import { route } from '../lib/route.ts';
 import { SESSION_COOKIE } from '../middleware/core.ts';
-import { audit } from './audit.ts';
+import { audit, auditRow } from './audit.ts';
 import { DuplicateKeyError } from '../store/types.ts';
+import type { SessionRow } from '../store/types.ts';
 
 export const DEFAULT_SETTINGS = {
   theme: 'dark' as const,
@@ -35,25 +36,26 @@ function publicUserRow(u: Record<string, unknown>) {
   };
 }
 
-async function startSession(s: Services, req: Request, res: Response, userId: string) {
+/** Creates a session record (not yet saved) and the function that hands it to the client. */
+function newSession(s: Services, req: Request, res: Response, userId: string) {
   const token = newToken();
   const csrfToken = newToken(24);
   const now = new Date();
   const expires = new Date(now.getTime() + s.config.sessionTtlDays * 86_400_000);
   const sessionId = newId();
-  await s.store.insertSession({
+  const row: SessionRow = {
     id: sessionId, user_id: userId, token_hash: sha256(token), csrf_token: csrfToken,
     user_agent: (req.get('user-agent') ?? '').slice(0, 300), ip: req.ctx.ip,
     created_at: now.toISOString(), last_seen_at: now.toISOString(), expires_at: expires.toISOString(), revoked_at: null,
-  });
-  res.cookie(SESSION_COOKIE, token, {
+  };
+  const setCookie = () => res.cookie(SESSION_COOKIE, token, {
     httpOnly: true,
     sameSite: 'lax',
     secure: s.config.env === 'production',
     path: '/',
     expires,
   });
-  return { sessionId, csrfToken, token, expiresAt: expires.toISOString() };
+  return { row, setCookie, csrfToken, token, expiresAt: expires.toISOString() };
 }
 
 export function authRouter(s: Services): Router {
@@ -71,18 +73,18 @@ export function authRouter(s: Services): Router {
       const passwordHash = await hashPassword(body.password);
       const id = newId();
       const now = nowIso();
+      const sess = newSession(s, req, res, id);
       const platformRole = s.config.platformAdminEmails.includes(body.email) ? 'platform_admin' : null;
       try {
         await s.store.insertUser({
           id, email: body.email, display_name: body.displayName, password_hash: passwordHash, platform_role: platformRole,
           settings_json: '{}', status: 'active', created_at: now, updated_at: now,
-        });
+        }, { session: sess.row, audit: [auditRow(req, { action: 'auth.register', actorUserId: id, targetType: 'user', targetId: id })] });
       } catch (err) {
         if (err instanceof DuplicateKeyError) throw conflict('An account with this email already exists');
         throw err;
       }
-      const sess = await startSession(s, req, res, id);
-      await audit(s.store, req, { action: 'auth.register', actorUserId: id, targetType: 'user', targetId: id });
+      sess.setCookie();
       const user = (await s.store.getUserById(id))!;
       res.status(201).json({ user: publicUser(user), csrfToken: sess.csrfToken, expiresAt: sess.expiresAt });
     },
@@ -103,8 +105,11 @@ export function authRouter(s: Services): Router {
         await audit(s.store, req, { action: 'auth.login', outcome: 'failure', actorUserId: user?.id ?? null, metadata: { reason: 'invalid_credentials' } });
         throw new AppError(401, 'UNAUTHENTICATED', 'Invalid email or password');
       }
-      const sess = await startSession(s, req, res, user.id);
-      await audit(s.store, req, { action: 'auth.login', actorUserId: user.id, targetType: 'session', targetId: sess.sessionId, metadata: { client: body.client } });
+      const sess = newSession(s, req, res, user.id);
+      await s.store.insertSession(sess.row, {
+        audit: [auditRow(req, { action: 'auth.login', actorUserId: user.id, targetType: 'session', targetId: sess.row.id, metadata: { client: body.client } })],
+      });
+      sess.setCookie();
       res.json({
         user: publicUser(user),
         csrfToken: sess.csrfToken,
@@ -128,8 +133,7 @@ export function authRouter(s: Services): Router {
     method: 'post', path: '/logout', tag: 'Auth', auth: 'session',
     summary: 'Revoke the current session', audit: ['auth.logout'],
     handler: async (req, res) => {
-      await s.store.revokeSession(req.ctx.sessionId!, nowIso());
-      await audit(s.store, req, { action: 'auth.logout', targetType: 'session', targetId: req.ctx.sessionId });
+      await s.store.revokeSession(req.ctx.sessionId!, nowIso(), { audit: [auditRow(req, { action: 'auth.logout', targetType: 'session', targetId: req.ctx.sessionId })] });
       res.clearCookie(SESSION_COOKIE, { path: '/' });
       res.status(204).end();
     },
@@ -156,8 +160,7 @@ export function authRouter(s: Services): Router {
       const sid = String(req.params.sessionId);
       const row = await s.store.getActiveSessionOfUser(sid, req.ctx.user!.id);
       if (!row) throw notFound('Session');
-      await s.store.revokeSession(sid, nowIso());
-      await audit(s.store, req, { action: 'auth.session.revoke', targetType: 'session', targetId: sid });
+      await s.store.revokeSession(sid, nowIso(), { audit: [auditRow(req, { action: 'auth.session.revoke', targetType: 'session', targetId: sid })] });
       res.status(204).end();
     },
   });
@@ -173,8 +176,7 @@ export function authRouter(s: Services): Router {
         throw new AppError(401, 'UNAUTHENTICATED', 'Current password is incorrect');
       }
       const hash = await hashPassword(body.newPassword);
-      await s.store.changePassword(user.id, hash, req.ctx.sessionId, nowIso());
-      await audit(s.store, req, { action: 'auth.password.change', targetType: 'user', targetId: user.id });
+      await s.store.changePassword(user.id, hash, req.ctx.sessionId, nowIso(), { audit: [auditRow(req, { action: 'auth.password.change', targetType: 'user', targetId: user.id })] });
       res.status(204).end();
     },
   });

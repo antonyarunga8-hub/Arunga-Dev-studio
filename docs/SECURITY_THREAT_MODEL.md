@@ -17,14 +17,14 @@ User credentials; session tokens; organization/project data and membership; audi
 | 3 | Spoofing | Stolen session after password change | Password change revokes other sessions | auth.test.ts | Login notifications |
 | 4 | Tampering | CSRF | SameSite=Lax + per-session CSRF token + Origin allow-list | auth.test.ts | — |
 | 5 | Tampering | Lost update | Optimistic concurrency (`version`) on org/project edits | projects.test.ts | — |
-| 6 | Tampering | Duplicate creates on retry | Idempotency-Key with request hash | projects.test.ts | Key expiry job |
-| 7 | Repudiation | Actions without trace | Append-only audit for every mutation and every denial, with request ID | projects/tenancy tests | Hash-chained audit, off-host copy |
+| 6 | Tampering | Duplicate creates on retry | Idempotency-Key with request hash, claimed before the work starts; kept 48 hours | projects/stabilisation tests | — |
+| 7 | Repudiation | Actions without trace | Append-only audit for every mutation and every denial, with request ID. A change and its audit entry are saved together or not at all. Administrators' reads of user activity are audited. Kept for 1 year | projects/tenancy/stabilisation tests | Hash-chained audit, off-host copy |
 | 8 | Info disclosure | Cross-tenant access / enumeration | Resource-level checks; 404 for invisible resources | tenancy.test.ts | Re-run on every new route (test pattern established) |
 | 9 | Info disclosure | Secrets in logs/audit | Key-based redaction in logger and audit metadata; no bodies in request log | auth/admin tests | Pattern-based secret scanning of values |
 | 10 | Info disclosure | Token leakage from DB | Session and invitation tokens stored as SHA-256 hashes; invitation tokens left out of idempotency records | auth/projects/concurrency tests | — |
 | 11 | DoS | Large bodies, request floods | 100 kB JSON limit; general rate limit | — | Upstream proxy limits in hosting |
 | 12 | Elevation | Privilege escalation via role edits | Only owners grant/revoke owner; last-owner protection, checked atomically with the change; admins cannot invite admins | tenancy/projects/concurrency tests | — |
-| 13 | Elevation | Invitation hijack | Token bound to invited email; single use; expiry; revocable; status rechecked atomically on accept | projects/concurrency tests | — |
+| 13 | Elevation | Invitation hijack | Token bound to invited email; single use; expiry; revocable; status rechecked atomically on accept; removing a member revokes the invitations they sent or were sent | projects/concurrency/stabilisation tests | — |
 | 14 | Elevation | Code.write → deploy | Permission model separates them | permissions.test.ts | Enforce on deploy routes when built |
 
 ## Mandatory controls for future subsystems (not yet built)
@@ -53,7 +53,25 @@ Hashed session tokens; HttpOnly + SameSite=Lax + Secure in production (productio
 1. **No email verification.** Anyone can register any address. Invitations still need the one-time token, but `/invitations/mine` reveals pending invitation org names to whoever holds the address. Fix: email verification (needs an email provider, which needs approval).
 2. **Bearer tokens obtainable from a browser** by sending `client: "mobile"` at login; such a token is readable by script. It still requires the password. Fix: restrict native issuance to a dedicated native auth flow (PKCE) when mobile ships.
 3. **Per-process rate limiter.** Single instance only.
-4. **Unbounded request log and idempotency table.** Needs retention jobs.
+4. ~~Unbounded request log and idempotency table.~~ Resolved in Phase 1C: requests are kept 30 days, idempotency records 48 hours, audit events 1 year. Notifications, old sessions and old invitations are still kept indefinitely.
 5. **No account lockout or MFA.**
 6. **No automated dependency/secret scanning in CI.** There is no CI yet.
 7. **Code execution:** none exists. The UI labels the workspace "not available yet". No execution path will ship without the isolated environment described above.
+
+## Phase 1C stabilisation (2026-12-29)
+
+Each defect was reproduced before it was fixed, and has a test in `stabilisation.test.ts` or `apps/web/test/`, except the stale-page and blank-page faults, which were checked by hand in a browser. All are verified on SQLite. The API tests also passed on MongoDB, file by file, on 2026-12-30; that is not equivalent to one uninterrupted full-suite run. See MONGODB_MIGRATION.md.
+
+| Finding | Fix |
+|---|---|
+| A removed member could rejoin with an older invitation, and invitations sent by a removed administrator kept working | Removal revokes both; the inviter's membership is rechecked when an invitation is saved |
+| An unknown `NODE_ENV` (such as `prod`) silently used development rules | Refused at startup. With MongoDB, `NODE_ENV` and the database name must be explicit |
+| A failed write of a replay record after a disconnect could stop the server | The write is awaited and its failure logged |
+| Two overlapping requests with one `Idempotency-Key` could both create a record | The key is claimed first |
+| A change could be saved without its audit entry | Both are written in one transaction |
+| A person removed from an organization at the same moment could still be added to a project | Membership is checked in the same transaction |
+| Removing an organization member could leave a project without an owner | Refused, or transferred to an organization owner on request (ADR-0005) |
+| Support engineers could read the full audit log, and administrators' reads left no trace | Audit log is for administrators only; reads are audited |
+| No way to block an account | Administrators can suspend and reinstate accounts; suspension ends every session |
+| Database outages were reported as 500, and liveness depended on the database | 503 with `Retry-After`; liveness is independent |
+| An expired session showed errors instead of the sign-in page; a malformed address blanked the app; fast switching showed another organization's data | Fixed in the web client |

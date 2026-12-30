@@ -50,6 +50,16 @@ export interface RequestLogFilter {
   statusMin?: number; statusMax?: number; errorCode?: string; from?: string; to?: string; limit: number;
 }
 
+/**
+ * Records saved in the same transaction as a change, and only if the change was
+ * made: a change can never be stored without its audit entry.
+ */
+export interface Effects {
+  audit?: AuditRow[];
+  notify?: NotificationRow[];
+  session?: SessionRow;
+}
+
 /** Thrown by stores when a unique constraint is violated (mapped to HTTP 409). */
 export class DuplicateKeyError extends Error {}
 
@@ -60,6 +70,19 @@ export class DuplicateKeyError extends Error {}
  */
 export type MembershipChange = 'ok' | 'stale' | 'last_owner';
 
+export interface OrgRemoval {
+  /** 'sole_project_owner': the member is the only owner of `projects`; nothing was changed. */
+  result: MembershipChange | 'sole_project_owner';
+  /** Projects the member was the only owner of. With 'ok', they were transferred. */
+  projects: { id: string; name: string }[];
+  revokedInvitations: number;
+}
+
+/** How long operational records are kept. */
+export const RETENTION_DAYS = { requestLog: 30, idempotencyKeys: 2, auditEvents: 365 } as const;
+export const retentionCutoff = (now: Date, kind: keyof typeof RETENTION_DAYS) =>
+  new Date(now.getTime() - RETENTION_DAYS[kind] * 86_400_000).toISOString();
+
 export interface Store {
   readonly driver: 'sqlite' | 'mongodb';
   init(): Promise<void>;
@@ -69,17 +92,19 @@ export interface Store {
   // users
   getUserById(id: string): Promise<UserRow | null>;
   getUserByEmail(email: string): Promise<UserRow | null>;
-  insertUser(u: UserRow): Promise<void>;
-  updateUserProfile(id: string, displayName: string, settingsJson: string, now: string): Promise<void>;
+  insertUser(u: UserRow, fx?: Effects): Promise<void>;
+  updateUserProfile(id: string, displayName: string, settingsJson: string, now: string, fx?: Effects): Promise<void>;
   /** Sets the hash and revokes every other active session of the user, atomically. */
-  changePassword(userId: string, hash: string, keepSessionId: string | null, now: string): Promise<void>;
-  setPlatformRole(userId: string, role: string | null, now: string): Promise<void>;
+  changePassword(userId: string, hash: string, keepSessionId: string | null, now: string, fx?: Effects): Promise<void>;
+  setPlatformRole(userId: string, role: string | null, now: string, fx?: Effects): Promise<void>;
+  /** Changes the status if it is still `from`. Leaving 'active' also revokes every session. */
+  setUserStatus(userId: string, from: string, to: string, now: string, fx?: Effects): Promise<boolean>;
 
   // sessions
-  insertSession(s: SessionRow): Promise<void>;
+  insertSession(s: SessionRow, fx?: Effects): Promise<void>;
   findSessionByTokenHash(tokenHash: string): Promise<{ session: SessionRow; user: UserRow } | null>;
   touchSession(id: string, now: string): Promise<void>;
-  revokeSession(id: string, now: string): Promise<void>;
+  revokeSession(id: string, now: string, fx?: Effects): Promise<void>;
   listActiveSessions(userId: string, now: string): Promise<SessionRow[]>;
   getActiveSessionOfUser(sessionId: string, userId: string): Promise<SessionRow | null>;
 
@@ -87,43 +112,53 @@ export interface Store {
   listOrgsForUser(userId: string, activeOnly: boolean): Promise<(OrgRow & { my_role: string })[]>;
   getOrg(id: string): Promise<OrgRow | null>;
   orgSlugExists(slug: string): Promise<boolean>;
-  createOrgWithOwner(org: OrgRow, ownerUserId: string, now: string): Promise<void>;
-  updateOrgName(id: string, name: string, expectedVersion: number, now: string): Promise<boolean>;
+  createOrgWithOwner(org: OrgRow, ownerUserId: string, now: string, fx?: Effects): Promise<void>;
+  updateOrgName(id: string, name: string, expectedVersion: number, now: string, fx?: Effects): Promise<boolean>;
   getOrgRole(orgId: string, userId: string): Promise<string | null>;
   listOrgMembers(orgId: string): Promise<MemberView[]>;
   /** Checks the expected role and the last-owner rule atomically with the change. */
-  setOrgMemberRole(orgId: string, userId: string, expectedRole: string, role: string): Promise<MembershipChange>;
-  /** As setOrgMemberRole; also removes every project membership in that org. */
-  removeOrgMember(orgId: string, userId: string, expectedRole: string): Promise<MembershipChange>;
+  setOrgMemberRole(orgId: string, userId: string, expectedRole: string, role: string, fx?: Effects): Promise<MembershipChange>;
+  /**
+   * As setOrgMemberRole. In the same transaction it removes every project membership in that org and
+   * revokes the pending invitations addressed to or sent by the member. If the member is the only owner
+   * of a project, `transferTo` (who must be an organization owner) becomes its owner; without it nothing
+   * is changed.
+   */
+  removeOrgMember(
+    orgId: string, userId: string, expectedRole: string, opts: { now: string; transferTo?: string },
+    fx?: (removal: OrgRemoval) => Effects,
+  ): Promise<OrgRemoval>;
   isEmailOrgMember(orgId: string, email: string): Promise<boolean>;
 
   // invitations
-  pendingInvitationExists(orgId: string, email: string, projectId: string | null, now: string): Promise<boolean>;
-  insertInvitation(i: InvitationRow): Promise<void>;
+  /** Refused if the inviter has left the organization or the same invitation is already pending. */
+  insertInvitation(i: InvitationRow, fx?: Effects): Promise<'ok' | 'duplicate' | 'inviter_left'>;
   getInvitation(id: string): Promise<InvitationRow | null>;
   getInvitationByTokenHash(hash: string): Promise<InvitationRow | null>;
   listOrgInvitations(orgId: string): Promise<InvitationRow[]>;
-  revokePendingInvitation(id: string, orgId: string): Promise<boolean>;
+  revokePendingInvitation(id: string, orgId: string, fx?: Effects): Promise<boolean>;
   listPendingInvitationsForEmail(email: string, now: string): Promise<(InvitationRow & { org_name: string })[]>;
   /**
    * Adds memberships that do not exist yet (never changes existing roles) and marks accepted, atomically.
    * Returns false, changing nothing, if the invitation is no longer pending or has expired.
    */
-  acceptInvitation(inv: InvitationRow, userId: string, now: string): Promise<boolean>;
+  acceptInvitation(inv: InvitationRow, userId: string, now: string, fx?: Effects): Promise<boolean>;
 
   // projects
   listProjectsForUser(orgId: string, userId: string, orgWide: boolean, status: 'active' | 'archived' | 'all'): Promise<(ProjectRow & { my_role: string | null })[]>;
   getProject(id: string): Promise<ProjectRow | null>;
   projectSlugExists(orgId: string, slug: string): Promise<boolean>;
-  createProjectWithOwner(p: ProjectRow, ownerUserId: string, now: string): Promise<void>;
-  updateProject(id: string, name: string, description: string, expectedVersion: number, now: string): Promise<boolean>;
-  setProjectStatus(id: string, status: string, now: string): Promise<void>;
+  /** Returns false, changing nothing, if the owner is not (or no longer) an organization member. */
+  createProjectWithOwner(p: ProjectRow, ownerUserId: string, now: string, fx?: Effects): Promise<boolean>;
+  updateProject(id: string, name: string, description: string, expectedVersion: number, now: string, fx?: Effects): Promise<boolean>;
+  setProjectStatus(id: string, status: string, now: string, fx?: Effects): Promise<void>;
   getProjectRole(projectId: string, userId: string): Promise<string | null>;
   listProjectMembers(projectId: string): Promise<MemberView[]>;
-  addProjectMember(projectId: string, userId: string, role: string, now: string): Promise<void>;
+  /** Returns false, changing nothing, if the user is not (or no longer) a member of the owning organization. */
+  addProjectMember(orgId: string, projectId: string, userId: string, role: string, now: string, fx?: Effects): Promise<boolean>;
   /** Checks the expected role and the last-owner rule atomically with the change. */
-  setProjectMemberRole(projectId: string, userId: string, expectedRole: string, role: string): Promise<MembershipChange>;
-  removeProjectMember(projectId: string, userId: string, expectedRole: string): Promise<MembershipChange>;
+  setProjectMemberRole(projectId: string, userId: string, expectedRole: string, role: string, fx?: Effects): Promise<MembershipChange>;
+  removeProjectMember(projectId: string, userId: string, expectedRole: string, fx?: Effects): Promise<MembershipChange>;
 
   // audit
   insertAudit(e: AuditRow): Promise<void>;
@@ -131,7 +166,6 @@ export interface Store {
   countAudit(f: { since: string; action?: string; outcome?: string }): Promise<number>;
 
   // notifications
-  insertNotification(n: NotificationRow): Promise<void>;
   listNotifications(userId: string, unreadOnly: boolean, limit: number): Promise<NotificationRow[]>;
   countUnreadNotifications(userId: string): Promise<number>;
   markNotificationRead(id: string, userId: string, now: string): Promise<boolean>;
@@ -144,13 +178,28 @@ export interface Store {
 
   // idempotency
   getIdempotency(userId: string, key: string): Promise<IdempotencyRow | null>;
-  putIdempotency(r: IdempotencyRow): Promise<void>;
+  /**
+   * Claims a key before the work starts (status 0 = in progress). Returns null when claimed, otherwise
+   * the record that holds the key. An in-progress record created before `staleBefore` was left behind
+   * by a stopped process and is taken over.
+   */
+  reserveIdempotency(r: IdempotencyRow, staleBefore: string): Promise<IdempotencyRow | null>;
+  /** Stores the response of the reservation `r`. */
+  finishIdempotency(r: IdempotencyRow, status: number, responseJson: string): Promise<void>;
+  /** Gives the key back after a request that changed nothing. */
+  releaseIdempotency(r: IdempotencyRow): Promise<void>;
+
+  /** Deletes records older than RETENTION_DAYS and returns how many. */
+  purgeExpired(now: Date): Promise<Record<keyof typeof RETENTION_DAYS, number>>;
 
   // operational counts
   counts(now: string): Promise<{ users: number; organizations: number; projects: number; activeSessions: number }>;
 
   /** Test/migration support: equality-filtered read of a logical table. */
   debugFind(table: TableName, where?: Row): Promise<Row[]>;
+  /** Migration support: number of records, and the records with the given ids (or key columns). */
+  rawCount(table: TableName): Promise<number>;
+  rawByKeys(table: TableName, keys: Row[]): Promise<Row[]>;
   /** Migration support: insert raw records into a logical table (used only by the SQLite→MongoDB migrator). */
   bulkInsertRaw(table: TableName, rows: Row[]): Promise<void>;
 }
@@ -160,3 +209,10 @@ export const TABLES = [
   'invitations', 'audit_events', 'notifications', 'request_log', 'idempotency_keys',
 ] as const;
 export type TableName = (typeof TABLES)[number];
+
+/** Columns that identify a record. request_log has none: identical rows are allowed. */
+export const KEYS: Record<Exclude<TableName, 'request_log'>, readonly string[]> = {
+  users: ['id'], sessions: ['id'], organizations: ['id'], org_members: ['org_id', 'user_id'], projects: ['id'],
+  project_members: ['project_id', 'user_id'], invitations: ['id'], audit_events: ['id'], notifications: ['id'],
+  idempotency_keys: ['user_id', 'idem_key'],
+};

@@ -6,14 +6,20 @@
 // - Multi-document changes run in transactions (Atlas clusters, including M0,
 //   are replica sets).
 // The database user only needs the built-in readWrite role on this database.
+import { isDeepStrictEqual } from 'node:util';
 import { MongoClient, MongoServerError } from 'mongodb';
 import type { ClientSession, Collection, Db, Document, Filter, IndexDescription } from 'mongodb';
-import { DuplicateKeyError, TABLES } from './types.ts';
+import { DuplicateKeyError, KEYS, TABLES, retentionCutoff } from './types.ts';
 import type {
-  AuditFilter, AuditRow, IdempotencyRow, InvitationRow, MembershipChange, MemberView, NotificationRow, OrgRow, ProjectRow,
+  AuditFilter, AuditRow, Effects, IdempotencyRow, InvitationRow, MembershipChange, MemberView, NotificationRow, OrgRemoval, OrgRow, ProjectRow,
   RequestLogFilter, RequestLogRow, Row, SessionRow, Store, TableName, UserRow,
 } from './types.ts';
 
+/**
+ * Increase this when COLLECTIONS changes: the next start then updates the
+ * validators of existing collections. Changes must be additive, so that the
+ * previous release still runs (rollback).
+ */
 export const MONGO_SCHEMA_VERSION = 1;
 
 const str = { bsonType: 'string' };
@@ -161,20 +167,48 @@ export class MongoStore implements Store {
 
   async init() {
     if (this.ownsClient) await this.client.connect();
+    const meta = this.db.collection<{ _id: number; name: string; applied_at: string }>('schema_migrations');
+    const upgrade = !(await meta.findOne({ _id: { $gte: MONGO_SCHEMA_VERSION } }));
     const existing = new Set((await this.db.listCollections({}, { nameOnly: true }).toArray()).map((x) => x.name));
     for (const table of TABLES) {
       const spec = COLLECTIONS[table];
-      if (!existing.has(table)) {
-        await this.db.createCollection(table, {
-          validator: { $jsonSchema: { bsonType: 'object', ...spec.schema } },
-          validationLevel: 'strict',
-          validationAction: 'error',
-        });
+      const rules = { validator: { $jsonSchema: { bsonType: 'object', ...spec.schema } }, validationLevel: 'strict', validationAction: 'error' } as const;
+      let found = existing.has(table);
+      if (!found) {
+        try {
+          await this.db.createCollection(table, rules);
+        } catch (e) {
+          // 48 = NamespaceExists: another instance is starting at the same time.
+          if (!(e instanceof MongoServerError && e.code === 48)) throw e;
+          found = true;
+        }
       }
+      if (found && upgrade) await this.updateRules(table, rules);
       await this.c(table).createIndexes(spec.indexes);
     }
-    const meta = this.db.collection<{ _id: number; name: string; applied_at: string }>('schema_migrations');
+    // Recorded last, so an interrupted upgrade is repeated at the next start.
     await meta.updateOne({ _id: MONGO_SCHEMA_VERSION }, { $setOnInsert: { name: 'platform_foundation', applied_at: new Date().toISOString() } }, { upsert: true });
+  }
+
+  /**
+   * Applies the current validator to an existing collection, if it differs. The
+   * app's own database user cannot (collMod needs dbAdmin, not readWrite), so this
+   * must not be attempted when nothing has changed, such as after an interrupted
+   * first start.
+   */
+  private async updateRules(table: TableName, rules: { validator: Document; validationLevel: 'strict'; validationAction: 'error' }) {
+    const [info] = await this.db.listCollections({ name: table }).toArray();
+    const { validator, validationLevel, validationAction } = (info as { options?: Document } | undefined)?.options ?? {};
+    if (isDeepStrictEqual({ validator, validationLevel, validationAction }, rules)) return;
+    try {
+      await this.db.command({ collMod: table, ...rules });
+    } catch (e) {
+      // 13 = Unauthorized. Atlas shared clusters answer 8000, which also covers
+      // other failures, so match its wording too.
+      const refused = e instanceof MongoServerError && (e.code === 13 || (e.code === 8000 && /not allowed to do action \[collMod\]/.test(e.message)));
+      if (!refused) throw e;
+      throw new Error(`The validation rules of collection "${table}" must be updated, which this database user may not do. Start this release once with a user that has the dbAdmin role on this database (see docs/MONGODB_MIGRATION.md)`, { cause: e });
+    }
   }
 
   async close() {
@@ -208,12 +242,29 @@ export class MongoStore implements Store {
       throw e;
     }
   }
-  private async insIgnore(table: TableName, r: Row, session?: ClientSession) {
-    try {
-      await this.c(table).insertOne(toDoc(table, r), { session });
-    } catch (e) {
-      if (!isDup(e)) throw e;
-    }
+  /** Runs `fn` in one transaction and, if `made` says it changed something, saves its effects with it. */
+  private change<T>(fn: (session: ClientSession) => Promise<T>, fx?: Effects, made: (result: T) => boolean = () => true): Promise<T> {
+    return this.withTx(async (session) => {
+      const result = await fn(session);
+      if (made(result)) await this.apply(session, fx);
+      return result;
+    });
+  }
+  private async apply(session: ClientSession, fx?: Effects) {
+    if (fx?.session) await this.ins('sessions', { ...fx.session }, session);
+    for (const n of fx?.notify ?? []) await this.ins('notifications', { ...n }, session);
+    for (const e of fx?.audit ?? []) await this.ins('audit_events', { ...e }, session);
+  }
+  /**
+   * Checks that a membership (optionally with a role) exists and writes to it, so
+   * a concurrent removal or role change conflicts instead of slipping past the check.
+   */
+  private async holdMembership(session: ClientSession, orgId: string, userId: string, role?: string) {
+    const r = await this.c('org_members').updateOne({ org_id: orgId, user_id: userId, ...(role ? { role } : {}) }, { $inc: { _lock: 1 } }, { session });
+    return r.matchedCount > 0;
+  }
+  private async lock(session: ClientSession, table: 'organizations' | 'projects', id: string) {
+    await this.c(table).updateOne({ _id: id }, { $inc: { _lock: 1 } }, { session });
   }
   private async findOne<T>(table: TableName, filter: Filter<Doc>): Promise<T | null> {
     return toRow<T>(await this.c(table).findOne(filter), COLLECTIONS[table].hasId);
@@ -238,43 +289,55 @@ export class MongoStore implements Store {
   private changeMembership(
     scope: { parent: 'organizations'; table: 'org_members'; key: 'org_id' } | { parent: 'projects'; table: 'project_members'; key: 'project_id' },
     scopeId: string, userId: string, expectedRole: string, nextRole: string | null,
-    apply: (member: Filter<Doc>, session: ClientSession) => Promise<unknown>,
+    apply: (member: Filter<Doc>, session: ClientSession) => Promise<unknown>, fx?: Effects,
   ): Promise<MembershipChange> {
     const losesOwner = expectedRole === 'owner' && nextRole !== 'owner';
-    return this.withTx<MembershipChange>(async (session) => {
-      if (losesOwner) await this.c(scope.parent).updateOne({ _id: scopeId }, { $inc: { _lock: 1 } }, { session });
+    return this.change<MembershipChange>(async (session) => {
+      if (losesOwner) await this.lock(session, scope.parent, scopeId);
       const member: Filter<Doc> = { [scope.key]: scopeId, user_id: userId };
       const current = await this.c(scope.table).findOne(member, { session });
       if (current?.role !== expectedRole) return 'stale';
       if (losesOwner && (await this.c(scope.table).countDocuments({ [scope.key]: scopeId, role: 'owner' }, { session })) <= 1) return 'last_owner';
       await apply(member, session);
       return 'ok';
-    });
+    }, fx, (r) => r === 'ok');
   }
 
   // ---- users
   getUserById(id: string) { return this.findOne<UserRow>('users', { _id: id }); }
   getUserByEmail(email: string) { return this.findOne<UserRow>('users', { email: email.toLowerCase() }); }
-  insertUser(u: UserRow) { return this.ins('users', { ...u, email: u.email.toLowerCase() }); }
-  async updateUserProfile(id: string, displayName: string, settingsJson: string, now: string) {
-    await this.c('users').updateOne({ _id: id }, { $set: { display_name: displayName, settings_json: settingsJson, updated_at: now } });
+  insertUser(u: UserRow, fx?: Effects) { return this.change((session) => this.ins('users', { ...u, email: u.email.toLowerCase() }, session), fx); }
+  updateUserProfile(id: string, displayName: string, settingsJson: string, now: string, fx?: Effects) {
+    return this.change(async (session) => {
+      await this.c('users').updateOne({ _id: id }, { $set: { display_name: displayName, settings_json: settingsJson, updated_at: now } }, { session });
+    }, fx);
   }
-  changePassword(userId: string, hash: string, keepSessionId: string | null, now: string) {
-    return this.withTx(async (session) => {
+  changePassword(userId: string, hash: string, keepSessionId: string | null, now: string, fx?: Effects) {
+    return this.change(async (session) => {
       await this.c('users').updateOne({ _id: userId }, { $set: { password_hash: hash, updated_at: now } }, { session });
       await this.c('sessions').updateMany(
         { user_id: userId, revoked_at: null, ...(keepSessionId ? { _id: { $ne: keepSessionId } } : {}) },
         { $set: { revoked_at: now } },
         { session },
       );
-    });
+    }, fx);
   }
-  async setPlatformRole(userId: string, role: string | null, now: string) {
-    await this.c('users').updateOne({ _id: userId }, { $set: { platform_role: role, updated_at: now } });
+  setPlatformRole(userId: string, role: string | null, now: string, fx?: Effects) {
+    return this.change(async (session) => {
+      await this.c('users').updateOne({ _id: userId }, { $set: { platform_role: role, updated_at: now } }, { session });
+    }, fx);
+  }
+  setUserStatus(userId: string, from: string, to: string, now: string, fx?: Effects) {
+    return this.change(async (session) => {
+      const r = await this.c('users').updateOne({ _id: userId, status: from }, { $set: { status: to, updated_at: now } }, { session });
+      if (r.matchedCount === 0) return false;
+      if (to !== 'active') await this.c('sessions').updateMany({ user_id: userId, revoked_at: null }, { $set: { revoked_at: now } }, { session });
+      return true;
+    }, fx, Boolean);
   }
 
   // ---- sessions
-  insertSession(s: SessionRow) { return this.ins('sessions', { ...s }); }
+  insertSession(s: SessionRow, fx?: Effects) { return this.change((session) => this.ins('sessions', { ...s }, session), fx); }
   async findSessionByTokenHash(tokenHash: string) {
     const session = await this.findOne<SessionRow>('sessions', { token_hash: tokenHash });
     if (!session) return null;
@@ -282,7 +345,11 @@ export class MongoStore implements Store {
     return user ? { session, user } : null;
   }
   async touchSession(id: string, now: string) { await this.c('sessions').updateOne({ _id: id }, { $set: { last_seen_at: now } }); }
-  async revokeSession(id: string, now: string) { await this.c('sessions').updateOne({ _id: id, revoked_at: null }, { $set: { revoked_at: now } }); }
+  revokeSession(id: string, now: string, fx?: Effects) {
+    return this.change(async (session) => {
+      await this.c('sessions').updateOne({ _id: id, revoked_at: null }, { $set: { revoked_at: now } }, { session });
+    }, fx);
+  }
   listActiveSessions(userId: string, now: string) {
     return this.find<SessionRow>('sessions', { user_id: userId, revoked_at: null, expires_at: { $gt: now } }, { last_seen_at: -1 });
   }
@@ -300,15 +367,17 @@ export class MongoStore implements Store {
   }
   getOrg(id: string) { return this.findOne<OrgRow>('organizations', { _id: id }); }
   async orgSlugExists(slug: string) { return (await this.c('organizations').countDocuments({ slug }, { limit: 1 })) > 0; }
-  createOrgWithOwner(org: OrgRow, ownerUserId: string, now: string) {
-    return this.withTx(async (session) => {
+  createOrgWithOwner(org: OrgRow, ownerUserId: string, now: string, fx?: Effects) {
+    return this.change(async (session) => {
       await this.ins('organizations', { ...org }, session);
       await this.ins('org_members', { org_id: org.id, user_id: ownerUserId, role: 'owner', created_at: now }, session);
-    });
+    }, fx);
   }
-  async updateOrgName(id: string, name: string, expectedVersion: number, now: string) {
-    const r = await this.c('organizations').updateOne({ _id: id, version: expectedVersion }, { $set: { name, updated_at: now }, $inc: { version: 1 } });
-    return r.modifiedCount > 0;
+  updateOrgName(id: string, name: string, expectedVersion: number, now: string, fx?: Effects) {
+    return this.change(async (session) => {
+      const r = await this.c('organizations').updateOne({ _id: id, version: expectedVersion }, { $set: { name, updated_at: now }, $inc: { version: 1 } }, { session });
+      return r.matchedCount > 0;
+    }, fx, Boolean);
   }
   async getOrgRole(orgId: string, userId: string) {
     return (await this.findOne<{ role: string }>('org_members', { org_id: orgId, user_id: userId }))?.role ?? null;
@@ -322,15 +391,51 @@ export class MongoStore implements Store {
       .sort((a, b) => (a.display_name < b.display_name ? -1 : a.display_name > b.display_name ? 1 : 0));
   }
   listOrgMembers(orgId: string) { return this.members('org_members', { org_id: orgId }); }
-  setOrgMemberRole(orgId: string, userId: string, expectedRole: string, role: string) {
+  setOrgMemberRole(orgId: string, userId: string, expectedRole: string, role: string, fx?: Effects) {
     return this.changeMembership({ parent: 'organizations', table: 'org_members', key: 'org_id' }, orgId, userId, expectedRole, role,
-      (member, session) => this.c('org_members').updateOne(member, { $set: { role } }, { session }));
+      (member, session) => this.c('org_members').updateOne(member, { $set: { role } }, { session }), fx);
   }
-  removeOrgMember(orgId: string, userId: string, expectedRole: string) {
-    return this.changeMembership({ parent: 'organizations', table: 'org_members', key: 'org_id' }, orgId, userId, expectedRole, null, async (member, session) => {
-      const projectIds = (await this.c('projects').find({ org_id: orgId }, { session, projection: { _id: 1 } }).toArray()).map((p) => p._id);
-      await this.c('project_members').deleteMany({ user_id: userId, project_id: { $in: projectIds } }, { session });
-      await this.c('org_members').deleteOne(member, { session });
+  removeOrgMember(orgId: string, userId: string, expectedRole: string, opts: { now: string; transferTo?: string }, fx?: (removal: OrgRemoval) => Effects) {
+    const refused = (result: OrgRemoval['result'], projects: OrgRemoval['projects'] = []): OrgRemoval => ({ result, projects, revokedInvitations: 0 });
+    return this.withTx<OrgRemoval>(async (session) => {
+      // Overlapping owner removals and new invitations write to the organization too, so they conflict with this.
+      await this.lock(session, 'organizations', orgId);
+      const member = await this.c('org_members').findOne({ org_id: orgId, user_id: userId }, { session });
+      if (member?.role !== expectedRole) return refused('stale');
+      if (expectedRole === 'owner' && (await this.c('org_members').countDocuments({ org_id: orgId, role: 'owner' }, { session })) <= 1) return refused('last_owner');
+
+      const mine = await this.c('project_members').find({ user_id: userId }, { session }).toArray();
+      const inOrg = await this.c('projects').find({ org_id: orgId, _id: { $in: mine.map((m) => m.project_id) } }, { session, projection: { name: 1 } }).sort({ _id: 1 }).toArray();
+      const projects: OrgRemoval['projects'] = [];
+      for (const p of inOrg) {
+        if (mine.find((m) => m.project_id === p._id)!.role !== 'owner') continue;
+        // As in changeMembership: two owners of one project leaving at once must conflict.
+        await this.lock(session, 'projects', p._id);
+        const owners = await this.c('project_members').countDocuments({ project_id: p._id, role: 'owner' }, { session });
+        if (owners <= 1) projects.push({ id: p._id, name: p.name });
+      }
+      if (projects.length) {
+        if (!opts.transferTo) return refused('sole_project_owner', projects);
+        if (!(await this.holdMembership(session, orgId, opts.transferTo, 'owner'))) return refused('stale');
+        for (const p of projects) {
+          await this.c('project_members').updateOne(
+            { project_id: p.id, user_id: opts.transferTo },
+            { $set: { role: 'owner' }, $setOnInsert: { created_at: opts.now } },
+            { upsert: true, session },
+          );
+        }
+      }
+      const user = await this.c('users').findOne({ _id: userId }, { session, projection: { email: 1 } });
+      const revoked = await this.c('invitations').updateMany(
+        { org_id: orgId, status: 'pending', $or: [{ invited_by: userId }, ...(user ? [{ email: user.email }] : [])] },
+        { $set: { status: 'revoked' } },
+        { session },
+      );
+      await this.c('project_members').deleteMany({ user_id: userId, project_id: { $in: inOrg.map((p) => p._id) } }, { session });
+      await this.c('org_members').deleteOne({ org_id: orgId, user_id: userId }, { session });
+      const removal: OrgRemoval = { result: 'ok', projects, revokedInvitations: revoked.modifiedCount };
+      await this.apply(session, fx?.(removal));
+      return removal;
     });
   }
   async isEmailOrgMember(orgId: string, email: string) {
@@ -339,23 +444,31 @@ export class MongoStore implements Store {
   }
 
   // ---- invitations
-  async pendingInvitationExists(orgId: string, email: string, projectId: string | null, now: string) {
-    return (await this.c('invitations').countDocuments({ org_id: orgId, email: email.toLowerCase(), status: 'pending', expires_at: { $gt: now }, project_id: projectId }, { limit: 1 })) > 0;
+  insertInvitation(i: InvitationRow, fx?: Effects) {
+    const email = i.email.toLowerCase();
+    return this.change<'ok' | 'duplicate' | 'inviter_left'>(async (session) => {
+      // Invitations of one organization are created one at a time, so the duplicate check holds.
+      await this.lock(session, 'organizations', i.org_id);
+      if (!(await this.holdMembership(session, i.org_id, i.invited_by))) return 'inviter_left';
+      const pending = { org_id: i.org_id, email, project_id: i.project_id, status: 'pending', expires_at: { $gt: i.created_at } };
+      if ((await this.c('invitations').countDocuments(pending, { limit: 1, session })) > 0) return 'duplicate';
+      await this.ins('invitations', { ...i, email }, session);
+      return 'ok';
+    }, fx, (r) => r === 'ok');
   }
-  insertInvitation(i: InvitationRow) { return this.ins('invitations', { ...i, email: i.email.toLowerCase() }); }
   getInvitation(id: string) { return this.findOne<InvitationRow>('invitations', { _id: id }); }
   getInvitationByTokenHash(hash: string) { return this.findOne<InvitationRow>('invitations', { token_hash: hash }); }
   listOrgInvitations(orgId: string) { return this.find<InvitationRow>('invitations', { org_id: orgId }, { created_at: -1 }); }
-  async revokePendingInvitation(id: string, orgId: string) {
-    return (await this.c('invitations').updateOne({ _id: id, org_id: orgId, status: 'pending' }, { $set: { status: 'revoked' } })).modifiedCount > 0;
+  revokePendingInvitation(id: string, orgId: string, fx?: Effects) {
+    return this.change(async (session) => (await this.c('invitations').updateOne({ _id: id, org_id: orgId, status: 'pending' }, { $set: { status: 'revoked' } }, { session })).matchedCount > 0, fx, Boolean);
   }
   async listPendingInvitationsForEmail(email: string, now: string) {
     const invs = await this.find<InvitationRow>('invitations', { email: email.toLowerCase(), status: 'pending', expires_at: { $gt: now } }, { created_at: -1 });
     const orgs = new Map((await this.find<OrgRow>('organizations', { _id: { $in: [...new Set(invs.map((i) => i.org_id))] } })).map((o) => [o.id, o.name]));
     return invs.filter((i) => orgs.has(i.org_id)).map((i) => ({ ...i, org_name: orgs.get(i.org_id)! }));
   }
-  acceptInvitation(inv: InvitationRow, userId: string, now: string) {
-    return this.withTx(async (session) => {
+  acceptInvitation(inv: InvitationRow, userId: string, now: string, fx?: Effects) {
+    return this.change(async (session) => {
       // Claim it first: a concurrent accept or revoke writes the same document and conflicts.
       const claimed = await this.c('invitations').updateOne(
         { _id: inv.id, status: 'pending', expires_at: { $gt: now } },
@@ -376,7 +489,7 @@ export class MongoStore implements Store {
         );
       }
       return true;
-    });
+    }, fx, Boolean);
   }
 
   // ---- projects
@@ -390,33 +503,43 @@ export class MongoStore implements Store {
   }
   getProject(id: string) { return this.findOne<ProjectRow>('projects', { _id: id }); }
   async projectSlugExists(orgId: string, slug: string) { return (await this.c('projects').countDocuments({ org_id: orgId, slug }, { limit: 1 })) > 0; }
-  createProjectWithOwner(p: ProjectRow, ownerUserId: string, now: string) {
-    return this.withTx(async (session) => {
+  createProjectWithOwner(p: ProjectRow, ownerUserId: string, now: string, fx?: Effects) {
+    return this.change(async (session) => {
+      if (!(await this.holdMembership(session, p.org_id, ownerUserId))) return false;
       await this.ins('projects', { ...p }, session);
       await this.ins('project_members', { project_id: p.id, user_id: ownerUserId, role: 'owner', created_at: now }, session);
-    });
+      return true;
+    }, fx, Boolean);
   }
-  async updateProject(id: string, name: string, description: string, expectedVersion: number, now: string) {
-    const r = await this.c('projects').updateOne({ _id: id, version: expectedVersion }, { $set: { name, description, updated_at: now }, $inc: { version: 1 } });
-    return r.modifiedCount > 0;
+  updateProject(id: string, name: string, description: string, expectedVersion: number, now: string, fx?: Effects) {
+    return this.change(async (session) => {
+      const r = await this.c('projects').updateOne({ _id: id, version: expectedVersion }, { $set: { name, description, updated_at: now }, $inc: { version: 1 } }, { session });
+      return r.matchedCount > 0;
+    }, fx, Boolean);
   }
-  async setProjectStatus(id: string, status: string, now: string) {
-    await this.c('projects').updateOne({ _id: id }, { $set: { status, updated_at: now }, $inc: { version: 1 } });
+  setProjectStatus(id: string, status: string, now: string, fx?: Effects) {
+    return this.change(async (session) => {
+      await this.c('projects').updateOne({ _id: id }, { $set: { status, updated_at: now }, $inc: { version: 1 } }, { session });
+    }, fx);
   }
   async getProjectRole(projectId: string, userId: string) {
     return (await this.findOne<{ role: string }>('project_members', { project_id: projectId, user_id: userId }))?.role ?? null;
   }
   listProjectMembers(projectId: string) { return this.members('project_members', { project_id: projectId }); }
-  addProjectMember(projectId: string, userId: string, role: string, now: string) {
-    return this.ins('project_members', { project_id: projectId, user_id: userId, role, created_at: now });
+  addProjectMember(orgId: string, projectId: string, userId: string, role: string, now: string, fx?: Effects) {
+    return this.change(async (session) => {
+      if (!(await this.holdMembership(session, orgId, userId))) return false;
+      await this.ins('project_members', { project_id: projectId, user_id: userId, role, created_at: now }, session);
+      return true;
+    }, fx, Boolean);
   }
-  setProjectMemberRole(projectId: string, userId: string, expectedRole: string, role: string) {
+  setProjectMemberRole(projectId: string, userId: string, expectedRole: string, role: string, fx?: Effects) {
     return this.changeMembership({ parent: 'projects', table: 'project_members', key: 'project_id' }, projectId, userId, expectedRole, role,
-      (member, session) => this.c('project_members').updateOne(member, { $set: { role } }, { session }));
+      (member, session) => this.c('project_members').updateOne(member, { $set: { role } }, { session }), fx);
   }
-  removeProjectMember(projectId: string, userId: string, expectedRole: string) {
+  removeProjectMember(projectId: string, userId: string, expectedRole: string, fx?: Effects) {
     return this.changeMembership({ parent: 'projects', table: 'project_members', key: 'project_id' }, projectId, userId, expectedRole, null,
-      (member, session) => this.c('project_members').deleteOne(member, { session }));
+      (member, session) => this.c('project_members').deleteOne(member, { session }), fx);
   }
 
   // ---- audit
@@ -441,7 +564,6 @@ export class MongoStore implements Store {
   }
 
   // ---- notifications
-  insertNotification(n: NotificationRow) { return this.ins('notifications', { ...n }); }
   async listNotifications(userId: string, unreadOnly: boolean, limit: number) {
     const docs = await this.c('notifications').find({ user_id: userId, ...(unreadOnly ? { read_at: null } : {}) }).sort({ created_at: -1, _id: -1 }).limit(limit).toArray();
     return docs.map((d) => toRow<NotificationRow>(d, true)!);
@@ -474,7 +596,35 @@ export class MongoStore implements Store {
 
   // ---- idempotency
   getIdempotency(userId: string, key: string) { return this.findOne<IdempotencyRow>('idempotency_keys', { user_id: userId, idem_key: key }); }
-  putIdempotency(r: IdempotencyRow) { return this.insIgnore('idempotency_keys', { ...r }); }
+  async reserveIdempotency(r: IdempotencyRow, staleBefore: string): Promise<IdempotencyRow | null> {
+    const key = { user_id: r.user_id, idem_key: r.idem_key };
+    // The unique index decides between concurrent claims, including two takeovers of one stale record.
+    await this.c('idempotency_keys').deleteOne({ ...key, status: 0, created_at: { $lt: staleBefore } });
+    try {
+      await this.ins('idempotency_keys', { ...r });
+      return null;
+    } catch (e) {
+      if (!(e instanceof DuplicateKeyError)) throw e;
+      // Gone again: its request was refused and gave the key back. Report it as still in progress.
+      return (await this.getIdempotency(r.user_id, r.idem_key)) ?? r;
+    }
+  }
+  async finishIdempotency(r: IdempotencyRow, status: number, responseJson: string) {
+    await this.c('idempotency_keys').updateOne({ user_id: r.user_id, idem_key: r.idem_key, status: 0, created_at: r.created_at }, { $set: { status, response_json: responseJson } });
+  }
+  async releaseIdempotency(r: IdempotencyRow) {
+    await this.c('idempotency_keys').deleteOne({ user_id: r.user_id, idem_key: r.idem_key, status: 0, created_at: r.created_at });
+  }
+
+  async purgeExpired(now: Date) {
+    const purge = async (table: TableName, column: string, kind: Parameters<typeof retentionCutoff>[1]) =>
+      (await this.c(table).deleteMany({ [column]: { $lt: retentionCutoff(now, kind) } })).deletedCount;
+    return {
+      requestLog: await purge('request_log', 'occurred_at', 'requestLog'),
+      idempotencyKeys: await purge('idempotency_keys', 'created_at', 'idempotencyKeys'),
+      auditEvents: await purge('audit_events', 'occurred_at', 'auditEvents'),
+    };
+  }
 
   async counts(now: string) {
     const [users, organizations, projects, activeSessions] = await Promise.all([
@@ -491,6 +641,13 @@ export class MongoStore implements Store {
     const filter: Doc = {};
     for (const [k, v] of Object.entries(where)) filter[k === 'id' && COLLECTIONS[table].hasId ? '_id' : k] = v;
     return this.find<Row>(table, filter as Filter<Doc>);
+  }
+  rawCount(table: TableName) { return this.c(table).countDocuments(); }
+  async rawByKeys(table: TableName, keys: Row[]) {
+    if (table === 'request_log') throw new Error('request_log has no key');
+    if (!keys.length) return [];
+    if (COLLECTIONS[table].hasId) return this.find<Row>(table, { _id: { $in: keys.map((k) => k.id) } });
+    return this.find<Row>(table, { $or: keys.map((key) => Object.fromEntries(KEYS[table].map((k) => [k, key[k]]))) });
   }
   async bulkInsertRaw(table: TableName, rows: Row[]) {
     if (!rows.length) return;

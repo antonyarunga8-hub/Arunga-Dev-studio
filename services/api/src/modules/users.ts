@@ -1,24 +1,24 @@
 import { Router } from 'express';
 import { z } from 'zod';
-import type { Store } from '../store/types.ts';
+import type { NotificationRow } from '../store/types.ts';
 import type { Services } from '../lib/context.ts';
 import { newId, nowIso } from '../lib/crypto.ts';
 import { notFound } from '../lib/errors.ts';
 import { route } from '../lib/route.ts';
-import { audit } from './audit.ts';
+import { auditRow } from './audit.ts';
 import { DEFAULT_SETTINGS, publicUser } from './auth.ts';
 
 const HHMM = /^([01]\d|2[0-3]):[0-5]\d$/;
 
-export async function notify(
-  store: Store,
+/** An in-app notification, to be saved with the change it reports (see Effects). */
+export function notificationRow(
   userId: string,
   n: { kind: string; title: string; body?: string; link?: string; orgId?: string | null; projectId?: string | null },
-) {
-  await store.insertNotification({
+): NotificationRow {
+  return {
     id: newId(), user_id: userId, kind: n.kind, title: n.title, body: n.body ?? '', link: n.link ?? null,
     org_id: n.orgId ?? null, project_id: n.projectId ?? null, created_at: nowIso(), read_at: null,
-  });
+  };
 }
 
 export function usersRouter(s: Services): Router {
@@ -58,8 +58,9 @@ export function usersRouter(s: Services): Router {
       const user = (await s.store.getUserById(req.ctx.user!.id))!;
       const current = { ...DEFAULT_SETTINGS, ...JSON.parse(String(user.settings_json)) };
       const next = { ...current, ...(body.settings ?? {}) };
-      await s.store.updateUserProfile(user.id, body.displayName ?? user.display_name, JSON.stringify(next), nowIso());
-      await audit(s.store, req, { action: 'user.update', targetType: 'user', targetId: user.id, metadata: { fields: Object.keys(body) } });
+      await s.store.updateUserProfile(user.id, body.displayName ?? user.display_name, JSON.stringify(next), nowIso(), {
+        audit: [auditRow(req, { action: 'user.update', targetType: 'user', targetId: user.id, metadata: { fields: Object.keys(body) } })],
+      });
       res.json({ user: publicUser((await s.store.getUserById(user.id))!) });
     },
   });

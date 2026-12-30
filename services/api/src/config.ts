@@ -19,22 +19,36 @@ export interface Config {
   trustProxy: number;
 }
 
+/** A whole number within limits; unset or empty means the default. */
+function integer(name: string, value: string | undefined, fallback: number, min: number, max: number): number {
+  if (value === undefined || value.trim() === '') return fallback;
+  const n = Number(value);
+  if (!Number.isInteger(n) || n < min || n > max) throw new ConfigError(`${name} must be a whole number from ${min} to ${max}`);
+  return n;
+}
+
+const ENVIRONMENTS = ['development', 'test', 'production'] as const;
+
 const list = (v: string | undefined) => (v ?? '').split(',').map((s) => s.trim()).filter(Boolean);
 
 export class ConfigError extends Error {}
 
 export function loadConfig(overrides: Partial<Config> = {}): Config {
-  const env = (process.env.NODE_ENV as Config['env']) || 'development';
+  // An unknown value must not fall back to development rules (insecure cookies,
+  // admin by email): refuse it.
+  const named = process.env.NODE_ENV || undefined;
+  if (named && !(ENVIRONMENTS as readonly string[]).includes(named)) throw new ConfigError(`NODE_ENV must be one of: ${ENVIRONMENTS.join(', ')}`);
+  const env = (named as Config['env'] | undefined) ?? 'development';
   const driver = (process.env.DATABASE_DRIVER ?? 'sqlite').toLowerCase();
   const base: Config = {
     env,
-    port: Number(process.env.PORT ?? process.env.API_PORT ?? 4000),
+    port: process.env.PORT ? integer('PORT', process.env.PORT, 4000, 0, 65_535) : integer('API_PORT', process.env.API_PORT, 4000, 0, 65_535),
     databaseDriver: driver === 'mongodb' ? 'mongodb' : 'sqlite',
     databasePath: process.env.DATABASE_PATH ?? './data/dev-studio.sqlite',
     mongodbUri: process.env.MONGODB_URI || null,
-    mongodbDbName: process.env.MONGODB_DB_NAME || 'arunga_dev_studio',
+    mongodbDbName: process.env.MONGODB_DB_NAME || '',
     allowedOrigins: list(process.env.ALLOWED_ORIGINS ?? (env === 'production' ? '' : 'http://localhost:5173')),
-    sessionTtlDays: Number(process.env.SESSION_TTL_DAYS ?? 14),
+    sessionTtlDays: integer('SESSION_TTL_DAYS', process.env.SESSION_TTL_DAYS, 14, 1, 365),
     // Registration has no email verification yet, so granting a platform role by
     // email in production would let anyone who registers that address first become
     // admin. Production uses `npm run grant-role -w @arunga/api` instead.
@@ -45,10 +59,15 @@ export function loadConfig(overrides: Partial<Config> = {}): Config {
     // code change reviewed for that purpose. The env var is intentionally ignored.
     enablePayments: false,
     webDistPath: process.env.WEB_DIST_PATH || null,
-    trustProxy: Number(process.env.TRUST_PROXY ?? (env === 'production' ? 1 : 0)),
+    trustProxy: integer('TRUST_PROXY', process.env.TRUST_PROXY, env === 'production' ? 1 : 0, 0, 10),
   };
   if (driver !== 'sqlite' && driver !== 'mongodb') throw new ConfigError(`Unknown DATABASE_DRIVER: ${driver}`);
   const config = { ...base, ...overrides };
+  if (config.databaseDriver === 'mongodb') {
+    // A hosted database: never guess the rules or the database to use.
+    if (!named && !overrides.env) throw new ConfigError('NODE_ENV must be set explicitly when DATABASE_DRIVER=mongodb');
+    if (!config.mongodbDbName) throw new ConfigError('MONGODB_DB_NAME must be set when DATABASE_DRIVER=mongodb');
+  }
   if (config.env === 'production') assertProductionSafe(config);
   return config;
 }

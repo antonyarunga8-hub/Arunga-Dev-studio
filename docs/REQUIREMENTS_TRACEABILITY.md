@@ -40,15 +40,15 @@ Data model for all rows below: migration 1 (`services/api/src/db/migrations.ts`)
 | R-109 | Passkeys/WebAuthn, MFA, OAuth | — | — | — | NOT_STARTED | — | Phase 1b; OAuth needs provider apps (approval) |
 | R-110 | User profile + settings (sound/haptics off by default, quiet hours, reduced motion) | `pages/Account.tsx` | `GET/PATCH /users/me` | session | VERIFIED | T:auth.test.ts, B1 | Quiet-hours enforcement on push delivery: Phase 8 |
 | R-111 | Organizations CRUD (create, read, rename w/ optimistic concurrency) | Workspace | `/organizations` | org.read / org.update | VERIFIED | T:tenancy, B1 | Org deletion/archival: NOT_STARTED |
-| R-112 | Org membership, role change, removal, last-owner protection | OrgMembersPage | `/organizations/:id/members` | org.member.manage | VERIFIED | T:tenancy.test.ts | — |
+| R-112 | Org membership, role change, removal, last-owner protection, project ownership transfer on removal | OrgMembersPage | `/organizations/:id/members` | org.member.manage | VERIFIED | T:tenancy.test.ts, T:stabilisation.test.ts | Phase 1C changes passed on MongoDB, file by file, 2026-12-30 |
 | R-113 | Invitations (create, list, revoke, accept by matching email, expiry) | InviteForm / AcceptInvitePage | `/organizations/:id/invitations`, `/invitations/accept` | org.invite | VERIFIED | T:projects.test.ts | Email delivery BLOCKED (manual one-time link shown instead) |
 | R-114 | RBAC with resource-level checks, server-side | Permission-driven UI | `modules/access.ts` | all | VERIFIED | T:tenancy.test.ts, T:permissions.test.ts | Custom roles: PROPOSED |
 | R-115 | Tenant isolation (no cross-org visibility; 404 not 403) | — | `requireOrg`, `projectAccess` | all | VERIFIED | T:tenancy.test.ts (10 cross-tenant probes) | — |
 | R-116 | Edit ≠ deploy (code.write never implies deployment.approve) | — | permissions package | — | VERIFIED | T:permissions.test.ts, T:tenancy.test.ts | — |
 | R-117 | Projects: create, read, update (versioned), archive/unarchive | Workspace | `/projects` | project.* | VERIFIED | T:projects.test.ts, B1 | Hard delete: NOT_STARTED (needs retention policy approval) |
 | R-118 | Project members (add org members only, roles, last-owner protection) | ProjectPage | `/projects/:id/members` | project.member.manage | VERIFIED | T:tenancy.test.ts | — |
-| R-119 | Idempotent create operations | `newIdempotencyKey()` | `Idempotency-Key` in `lib/route.ts` | — | VERIFIED | T:projects.test.ts | — |
-| R-120 | Audit trail (append-only, redacted metadata, denials recorded) | OrgAuditPage | `modules/audit.ts` | audit.read | VERIFIED | T:projects.test.ts, T:tenancy.test.ts | Tamper-evidence (hash chain) PROPOSED; export NOT_STARTED |
+| R-119 | Idempotent create operations, including overlapping retries | `newIdempotencyKey()` | `Idempotency-Key` in `lib/route.ts` | — | VERIFIED | T:projects.test.ts, T:stabilisation.test.ts | Phase 1C changes passed on MongoDB, file by file, 2026-12-30 |
+| R-120 | Audit trail (append-only, redacted metadata, denials recorded, saved with the change) | OrgAuditPage | `modules/audit.ts` | audit.read | VERIFIED | T:projects.test.ts, T:tenancy.test.ts, T:stabilisation.test.ts | Phase 1C changes passed on MongoDB, file by file, 2026-12-30. Tamper-evidence (hash chain) PROPOSED; export NOT_STARTED |
 | R-121 | In-app notifications | NotificationsPage, badge | `/notifications` | session | VERIFIED | T:projects.test.ts | Push (FCM/APNs), email: Phase 8 / BLOCKED |
 | R-122 | Consistent error envelope with request ID | `ErrorBox` | `errorHandler` | — | VERIFIED | T:projects/admin tests | — |
 | R-123 | Request IDs + correlation (accept inbound X-Request-Id) | shown in errors | `requestContext` | — | VERIFIED | T:admin.test.ts | Distributed tracing (OpenTelemetry) NOT_STARTED |
@@ -62,6 +62,8 @@ Data model for all rows below: migration 1 (`services/api/src/db/migrations.ts`)
 | R-131 | Account deletion workflow | — | — | — | NOT_STARTED | — | Needs retention policy decision |
 | R-133 | Production-safe startup + no email-based admin bootstrap in production | — | `assertProductionSafe`, `grant-role` script | — | VERIFIED | T:hardening.test.ts, production smoke test | — |
 | R-134 | Same-origin serving of the web app by the API | — | `WEB_DIST_PATH` in `app.ts` | — | VERIFIED | T:hardening.test.ts, production smoke test | — |
+| R-135 | Retention: requests 30 days, idempotency records 48 hours, audit 1 year | — | `purgeExpired`, `server.ts` | — | VERIFIED | T:stabilisation.test.ts (deletion; the 6-hour timer is not tested) | Phase 1C changes passed on MongoDB, file by file, 2026-12-30 |
+| R-136 | Admin: suspend and reinstate accounts; restricted, audited support access | AdminPage | `/admin/users/*`, `/admin/audit` | platform_admin | VERIFIED | T:stabilisation.test.ts, manual browser check | Phase 1C changes passed on MongoDB, file by file, 2026-12-30 |
 | R-132 | Payments disabled | — | `config.enablePayments = false` hard-coded | — | VERIFIED | `/admin/health` reports `disabled` | Activation requires approval |
 
 ## Phases 2–10 — not started (preserved scope)

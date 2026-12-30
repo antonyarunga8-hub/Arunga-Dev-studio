@@ -1,5 +1,5 @@
 import type { Request } from 'express';
-import type { Store } from '../store/types.ts';
+import type { AuditRow, Store } from '../store/types.ts';
 import { newId, nowIso } from '../lib/crypto.ts';
 import { redact } from '../lib/logger.ts';
 
@@ -14,9 +14,12 @@ export interface AuditInput {
   actorUserId?: string | null;
 }
 
-/** Append-only audit trail. Metadata is redacted before storage. */
-export async function audit(store: Store, req: Request, e: AuditInput): Promise<void> {
-  await store.insertAudit({
+/**
+ * An entry for the append-only audit trail, to be saved with the change it
+ * describes (see Effects). Metadata is redacted.
+ */
+export function auditRow(req: Request, e: AuditInput): AuditRow {
+  return {
     id: newId(),
     occurred_at: nowIso(),
     actor_user_id: e.actorUserId !== undefined ? e.actorUserId : (req.ctx?.user?.id ?? null),
@@ -29,7 +32,12 @@ export async function audit(store: Store, req: Request, e: AuditInput): Promise<
     request_id: req.ctx?.requestId ?? null,
     ip: req.ctx?.ip ?? null,
     metadata_json: JSON.stringify(redact(e.metadata ?? {})),
-  });
+  };
+}
+
+/** Records something that changed no data: a refusal, a failed attempt or an administrator's read. */
+export async function audit(store: Store, req: Request, e: AuditInput): Promise<void> {
+  await store.insertAudit(auditRow(req, e));
 }
 
 export function auditRowToJson(row: object) {

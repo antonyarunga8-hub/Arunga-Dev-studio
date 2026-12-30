@@ -37,7 +37,7 @@ One Node process serves both the API and the built web app (same origin, so the 
 npm run build
 $env:NODE_ENV='production'; $env:DATABASE_PATH='<persistent path>'; $env:ALLOWED_ORIGINS='https://<your site>'; $env:WEB_DIST_PATH='../../apps/web/dist'; npm start
 ```
-Production refuses to start with development defaults.
+Production refuses to start with development defaults, and the server refuses to start with an unknown `NODE_ENV` or an invalid numeric setting.
 
 ## Verify
 ```powershell

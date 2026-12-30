@@ -11,7 +11,7 @@ const ERROR_SCHEMA = {
       type: 'object',
       required: ['code', 'message', 'requestId'],
       properties: {
-        code: { type: 'string', enum: ['VALIDATION_FAILED', 'UNAUTHENTICATED', 'FORBIDDEN', 'NOT_FOUND', 'CONFLICT', 'VERSION_CONFLICT', 'IDEMPOTENCY_MISMATCH', 'RATE_LIMITED', 'CSRF_FAILED', 'ORIGIN_REJECTED', 'PAYLOAD_TOO_LARGE', 'INTERNAL'] },
+        code: { type: 'string', enum: ['VALIDATION_FAILED', 'UNAUTHENTICATED', 'FORBIDDEN', 'NOT_FOUND', 'CONFLICT', 'VERSION_CONFLICT', 'IDEMPOTENCY_MISMATCH', 'RATE_LIMITED', 'CSRF_FAILED', 'ORIGIN_REJECTED', 'PAYLOAD_TOO_LARGE', 'UNAVAILABLE', 'INTERNAL'] },
         message: { type: 'string' },
         requestId: { type: 'string' },
         details: {},

@@ -1,7 +1,8 @@
 // Store-level guarantees, run against whichever driver the suite targets.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { MongoStore, COLLECTIONS } from '../src/store/mongo.ts';
+import type { Db } from 'mongodb';
+import { MongoStore, COLLECTIONS, MONGO_SCHEMA_VERSION } from '../src/store/mongo.ts';
 import { TABLES } from '../src/store/types.ts';
 import { TEST_DRIVER, makeStore } from './helpers.ts';
 
@@ -66,4 +67,25 @@ test('MongoDB collections have the documented validators and unique indexes', { 
     }
   }
   assert.deepEqual((await store.ping()).schemaVersion, 1);
+});
+
+test('an existing MongoDB collection without validation rules is upgraded, or refused if the user may not do that', { skip: TEST_DRIVER !== 'mongodb' && 'requires TEST_DB_DRIVER=mongodb' }, async () => {
+  const store = (await makeStore()) as MongoStore;
+  const { db } = store as unknown as { db: Db };
+  // As an interrupted first start leaves it: rules in place, version not recorded.
+  await db.collection('schema_migrations').deleteMany({});
+  await store.init();
+  assert.equal((await store.ping()).schemaVersion, MONGO_SCHEMA_VERSION);
+  // As an older release might leave it: no rules.
+  await db.collection('schema_migrations').deleteMany({});
+  await db.collection('users').drop();
+  await db.createCollection('users');
+  const refusal = await store.init().then(() => null, (e: Error) => e);
+  if (refusal) {
+    // The test user on Atlas has readWrite only.
+    assert.match(refusal.message, /dbAdmin/);
+    assert.equal((await store.ping()).schemaVersion, 0);
+  } else {
+    await assert.rejects(store.bulkInsertRaw('users', [{ ...user('u-bad', 'bad@arunga.test'), status: 'bogus' }]), /validation/i);
+  }
 });
