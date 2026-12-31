@@ -11,7 +11,7 @@ import { MongoClient, MongoServerError } from 'mongodb';
 import type { ClientSession, Collection, Db, Document, Filter, IndexDescription } from 'mongodb';
 import { ClaimLostError, DuplicateKeyError, KEYS, REQUEST_LOG_MAX_ROWS, TABLES, retentionCutoff } from './types.ts';
 import type {
-  AuditFilter, AuditRow, Effects, IdempotencyRow, InvitationRow, MembershipChange, MemberView, NotificationRow, OrgRemoval, OrgRow, ProjectRow,
+  AuditFilter, AuditRow, Effects, IdempotencyRow, InvitationResult, InvitationRow, MembershipChange, MemberView, NotificationRow, OrgRemoval, OrgRow, ProjectRow,
   RequestLogFilter, RequestLogRow, Row, SessionRow, Store, TableName, UserRow,
 } from './types.ts';
 
@@ -342,7 +342,10 @@ export class MongoStore implements Store {
     return this.change(async (session) => {
       const r = await this.c('users').updateOne({ _id: userId, status: from }, { $set: { status: to, updated_at: now } }, { session });
       if (r.matchedCount === 0) return false;
-      if (to !== 'active') await this.c('sessions').updateMany({ user_id: userId, revoked_at: null }, { $set: { revoked_at: now } }, { session });
+      if (to !== 'active') {
+        await this.c('sessions').updateMany({ user_id: userId, revoked_at: null }, { $set: { revoked_at: now } }, { session });
+        await this.c('invitations').updateMany({ invited_by: userId, status: 'pending' }, { $set: { status: 'revoked' } }, { session });
+      }
       return true;
     }, fx, Boolean);
   }
@@ -463,12 +466,17 @@ export class MongoStore implements Store {
   }
 
   // ---- invitations
-  insertInvitation(i: InvitationRow, fx?: Effects) {
+  insertInvitation(i: InvitationRow, inviterRole: string, fx?: Effects) {
     const email = i.email.toLowerCase();
-    return this.change<'ok' | 'duplicate' | 'inviter_left'>(async (session) => {
+    return this.change<InvitationResult>(async (session) => {
       // Invitations of one organization are created one at a time, so the duplicate check holds.
       await this.lock(session, 'organizations', i.org_id);
-      if (!(await this.holdMembership(session, i.org_id, i.invited_by))) return 'inviter_left';
+      // Written to as well, so that a concurrent suspension conflicts instead of missing this invitation.
+      const active = await this.c('users').updateOne({ _id: i.invited_by, status: 'active' }, { $inc: { _lock: 1 } }, { session });
+      if (!active.matchedCount) return 'inviter_left';
+      if (!(await this.holdMembership(session, i.org_id, i.invited_by, inviterRole))) {
+        return (await this.holdMembership(session, i.org_id, i.invited_by)) ? 'stale' : 'inviter_left';
+      }
       const pending = { org_id: i.org_id, email, project_id: i.project_id, status: 'pending', expires_at: { $gt: i.created_at } };
       if ((await this.c('invitations').countDocuments(pending, { limit: 1, session })) > 0) return 'duplicate';
       await this.ins('invitations', { ...i, email }, session);

@@ -5,7 +5,7 @@ import { all, one, openDatabase, run, tx } from '../db/database.ts';
 import type { Db } from '../db/database.ts';
 import { ClaimLostError, DuplicateKeyError, KEYS, REQUEST_LOG_MAX_ROWS, TABLES, retentionCutoff } from './types.ts';
 import type {
-  AuditFilter, AuditRow, Effects, IdempotencyRow, InvitationRow, MembershipChange, MemberView, NotificationRow, OrgRemoval, OrgRow, ProjectRow,
+  AuditFilter, AuditRow, Effects, IdempotencyRow, InvitationResult, InvitationRow, MembershipChange, MemberView, NotificationRow, OrgRemoval, OrgRow, ProjectRow,
   RequestLogFilter, RequestLogRow, Row, SessionRow, Store, TableName, UserRow,
 } from './types.ts';
 
@@ -93,7 +93,10 @@ export class SqliteStore implements Store {
   setUserStatus(userId: string, from: string, to: string, now: string, fx?: Effects) {
     return this.change(() => {
       if (!this.update('UPDATE users SET status = ?, updated_at = ? WHERE id = ? AND status = ?', to, now, userId, from)) return false;
-      if (to !== 'active') run(this.db, 'UPDATE sessions SET revoked_at = ? WHERE user_id = ? AND revoked_at IS NULL', now, userId);
+      if (to !== 'active') {
+        run(this.db, 'UPDATE sessions SET revoked_at = ? WHERE user_id = ? AND revoked_at IS NULL', now, userId);
+        run(this.db, "UPDATE invitations SET status = 'revoked' WHERE invited_by = ? AND status = 'pending'", userId);
+      }
       return true;
     }, fx, Boolean);
   }
@@ -188,9 +191,11 @@ export class SqliteStore implements Store {
   }
 
   // ---- invitations
-  insertInvitation(i: InvitationRow, fx?: Effects) {
-    return this.change<'ok' | 'duplicate' | 'inviter_left'>(() => {
-      if (!this.isOrgMember(i.org_id, i.invited_by)) return 'inviter_left';
+  insertInvitation(i: InvitationRow, inviterRole: string, fx?: Effects) {
+    return this.change<InvitationResult>(() => {
+      const inviter = one<{ role: string }>(this.db, "SELECT m.role FROM org_members m JOIN users u ON u.id = m.user_id WHERE m.org_id = ? AND m.user_id = ? AND u.status = 'active'", i.org_id, i.invited_by);
+      if (!inviter) return 'inviter_left';
+      if (inviter.role !== inviterRole) return 'stale';
       if (one(this.db, "SELECT 1 FROM invitations WHERE org_id = ? AND email = ? AND project_id IS ? AND status = 'pending' AND expires_at > ?", i.org_id, i.email, i.project_id, i.created_at)) return 'duplicate';
       insert(this.db, 'invitations', { ...i });
       return 'ok';

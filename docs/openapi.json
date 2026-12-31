@@ -2534,7 +2534,7 @@
         "tags": [
           "Admin"
         ],
-        "summary": "Suspend an account: blocks sign-in and revokes every session",
+        "summary": "Suspend an account: blocks sign-in, revokes every session and withdraws the pending invitations it sent",
         "security": [
           {
             "sessionCookie": []

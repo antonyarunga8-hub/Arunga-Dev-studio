@@ -17,7 +17,7 @@ User credentials; session tokens; organization/project data and membership; audi
 | 3 | Spoofing | Stolen session after password change | Password change revokes other sessions; a sign-in or second password change that overlaps it, or a suspension, is refused (the hash and status are rechecked in the same transaction) | auth/stabilisation tests | Login notifications |
 | 4 | Tampering | CSRF | SameSite=Lax + per-session CSRF token + Origin allow-list | auth.test.ts | — |
 | 5 | Tampering | Lost update | Optimistic concurrency (`version`) on org/project edits | projects.test.ts | — |
-| 6 | Tampering | Duplicate creates on retry | Idempotency-Key with request hash, claimed before the work starts and completed in the same transaction as the change; kept 48 hours | projects/stabilisation tests | The web client makes a new key for every submit, so clicking again after an error is not recognised as a retry |
+| 6 | Tampering | Duplicate creates on retry | Idempotency-Key with request hash, claimed before the work starts and completed in the same transaction as the change; kept 48 hours | projects/stabilisation tests | The web client reuses the key when the same input is sent again after an error, but not after the page is reloaded |
 | 7 | Repudiation | Actions without trace | Append-only audit for every mutation and every denial, with request ID. A change and its audit entry are saved together or not at all. Administrators' reads of user activity are audited. Kept for 1 year | projects/tenancy/stabilisation tests | Hash-chained audit, off-host copy |
 | 8 | Info disclosure | Cross-tenant access / enumeration | Resource-level checks; 404 for invisible resources | tenancy.test.ts | Re-run on every new route (test pattern established) |
 | 9 | Info disclosure | Secrets in logs/audit | Key-based redaction in logger and audit metadata; no bodies in request log | auth/admin tests | Pattern-based secret scanning of values |
@@ -85,5 +85,9 @@ Found by the Phase 1D review, reproduced, then fixed. Tests: `request-log.test.t
 | Rate-limited requests could fill the database through the request log | See row 11 |
 | A database failure just after a change was saved gave its `Idempotency-Key` back, so a retry repeated the change | The answer is saved in the same transaction as the change, and no reads follow it |
 | Signing in with the old password during a password change or suspension left a session that survived it; two overlapping password changes could both use the old password | See row 3 |
+| An administrator demoted while a request was running could still send that invitation | The role is rechecked when the invitation is saved |
+| Invitations sent by a suspended person kept working | Suspension withdraws them; reinstating does not bring them back |
+| A server whose port was in use reported that it had started, and exited without an error | It logs the failure and exits with code 1 |
+| Clicking Create again after a lost answer could create a duplicate, because the web client made a new key each time | The key is kept until the creation succeeds |
 
-Still open, all low: an administrator demoted while a request is running can still send that invitation; invitations sent by a suspended person keep working; a server whose port is in use reports that it started.
+Still open, low: other changes to members and settings check the caller's role before the transaction, not in it, so one already running when the caller is demoted can still complete.

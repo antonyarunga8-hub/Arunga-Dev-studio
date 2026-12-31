@@ -198,7 +198,7 @@ export function organizationsRouter(s: Services): Router {
         acceptToken: token,
         delivery: 'manual', // No email provider configured; share the token/link yourself.
       };
-      const created = await db.insertInvitation(invitation, {
+      const created = await db.insertInvitation(invitation, a.role, {
         replay: replayOf(res, 201, payload),
         audit: [auditRow(req, { action: 'invitation.create', orgId, projectId: body.projectId, targetType: 'invitation', targetId: id, metadata: { email: body.email, orgRole: body.orgRole, projectRole: body.projectRole } })],
         notify: invitee ? [notificationRow(invitee.id, {
@@ -208,6 +208,7 @@ export function organizationsRouter(s: Services): Router {
       });
       if (created === 'duplicate') throw conflict('A pending invitation already exists for this email');
       if (created === 'inviter_left') throw notFound('Organization');
+      if (created === 'stale') throw new AppError(409, 'VERSION_CONFLICT', 'Your role in this organization was changed; reload and retry');
       res.status(201).json(payload);
     },
   });

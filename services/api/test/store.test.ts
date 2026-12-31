@@ -39,7 +39,7 @@ test('accepting an invitation is atomic and never changes an existing role', asy
     id: 'inv-a', org_id: 'org-a', project_id: 'p-a', email: 'o@arunga.test', org_role: 'viewer', project_role: 'reviewer',
     token_hash: 'th-a', status: 'pending', invited_by: 'owner', created_at: now(), expires_at: '2999-01-01T00:00:00.000Z', accepted_by: null, accepted_at: null,
   };
-  await store.insertInvitation(inv);
+  await store.insertInvitation(inv, 'owner');
   await store.acceptInvitation(inv, 'owner', now());
   assert.equal(await store.getOrgRole('org-a', 'owner'), 'owner');
   assert.equal(await store.getProjectRole('p-a', 'owner'), 'owner');

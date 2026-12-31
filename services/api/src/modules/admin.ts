@@ -165,7 +165,7 @@ export function adminRouter(s: Services): Router {
   for (const [action, from, to] of [['suspend', 'active', 'suspended'], ['reinstate', 'suspended', 'active']] as const) {
     route(r, P, db, {
       method: 'post', path: `/admin/users/:userId/${action}`, tag: 'Admin', auth: 'platform_admin',
-      summary: action === 'suspend' ? 'Suspend an account: blocks sign-in and revokes every session' : 'Reinstate a suspended account',
+      summary: action === 'suspend' ? 'Suspend an account: blocks sign-in, revokes every session and withdraws the pending invitations it sent' : 'Reinstate a suspended account',
       audit: [`admin.user.${action}`],
       body: z.object({ reason: z.string().trim().min(3).max(500) }).strict(),
       responses: { 200: 'Changed', 409: `The account is not ${from}, is your own, or has a platform role` },

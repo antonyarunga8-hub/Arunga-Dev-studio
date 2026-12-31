@@ -3,6 +3,8 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
+import { createServer } from 'node:net';
+import type { AddressInfo } from 'node:net';
 import { fileURLToPath } from 'node:url';
 import request from 'supertest';
 import { createApp } from '../src/app.ts';
@@ -495,4 +497,68 @@ test('1D-3: of two password changes made with the same old password, only one su
     request(app).post('/api/v1/auth/password').set('Authorization', `Bearer ${other.body.accessToken}`).send({ currentPassword: OLD, newPassword: 'someone-elses-password' }).then((r) => r.status),
   ]);
   assert.deepEqual(results.sort(), [204, 401]);
+});
+
+test('1D-4: an administrator demoted while inviting someone does not send the invitation', async () => {
+  const { app: plain, store, config } = await makeApp();
+  const owner = await signUp(plain);
+  const org = await createOrg(owner);
+  const admin = await addOrgMember(plain, owner, org.id, 'admin');
+  // The demotion lands after the permission check, just before the invitation is saved.
+  let demote = true;
+  const app = createApp(overlapping(store, async (method) => {
+    if (method !== 'isEmailOrgMember' || !demote) return;
+    demote = false;
+    assert.equal((await patch(owner, `/organizations/${org.id}/members/${admin.id}`, { role: 'member' })).status, 200);
+  }), config).app;
+  const login = await request(app).post('/api/v1/auth/login').send({ email: admin.email, password: OLD, client: 'mobile' });
+  const res = await request(app).post(`/api/v1/organizations/${org.id}/invitations`).set('Authorization', `Bearer ${login.body.accessToken}`).send({ email: 'late@arunga.test' });
+  assert.equal(res.status, 409, JSON.stringify(res.body));
+  assert.equal(res.body.error.code, 'VERSION_CONFLICT');
+  assert.equal((await store.debugFind('invitations', { email: 'late@arunga.test' })).length, 0);
+});
+
+test('1D-5: suspending an account withdraws the invitations it sent, and only those', async () => {
+  const { app, store, admin } = await platformUsers();
+  const owner = await signUp(app);
+  const org = await createOrg(owner);
+  const inviter = await addOrgMember(app, owner, org.id, 'admin');
+  const [a, b] = [await signUp(app), await signUp(app)];
+  const fromInviter = await post(inviter, `/organizations/${org.id}/invitations`, { email: a.email });
+  const fromOwner = await post(owner, `/organizations/${org.id}/invitations`, { email: b.email });
+  assert.equal((await post(admin, `/admin/users/${inviter.id}/suspend`, { reason: 'Abuse report' })).status, 200);
+  assert.equal((await post(a, '/invitations/accept', { token: fromInviter.body.acceptToken })).status, 404);
+  assert.equal((await post(b, '/invitations/accept', { token: fromOwner.body.acceptToken })).status, 200);
+  assert.equal((await post(admin, `/admin/users/${inviter.id}/reinstate`, { reason: 'Resolved' })).status, 200);
+  assert.equal((await store.getInvitation(fromInviter.body.invitation.id))!.status, 'revoked', 'reinstating does not bring it back');
+});
+
+test('1D-5: an invitation cannot be sent by someone suspended while the request was running', async () => {
+  const { app: plain, store, config } = await makeApp();
+  const owner = await signUp(plain);
+  const org = await createOrg(owner);
+  const app = createApp(overlapping(store, async (method) => {
+    if (method === 'isEmailOrgMember') await store.setUserStatus(owner.id, 'active', 'suspended', new Date().toISOString());
+  }), config).app;
+  const login = await request(app).post('/api/v1/auth/login').send({ email: owner.email, password: OLD, client: 'mobile' });
+  const res = await request(app).post(`/api/v1/organizations/${org.id}/invitations`).set('Authorization', `Bearer ${login.body.accessToken}`).send({ email: 'late@arunga.test' });
+  assert.equal(res.status, 404, JSON.stringify(res.body));
+  assert.equal((await store.debugFind('invitations', { email: 'late@arunga.test' })).length, 0);
+});
+
+test('1D-6: the server reports a port that is already in use and exits with an error', async () => {
+  const taken = createServer();
+  await new Promise<void>((r) => taken.listen(0, r));
+  const { port } = taken.address() as AddressInfo;
+  try {
+    // Always SQLite in memory: this must not touch a configured database.
+    const env = { ...process.env, NODE_ENV: 'development', PORT: String(port), DATABASE_DRIVER: 'sqlite', DATABASE_PATH: ':memory:', MONGODB_URI: '', WEB_DIST_PATH: '' };
+    const run = spawnSync(process.execPath, [fileURLToPath(new URL('../src/server.ts', import.meta.url))], { encoding: 'utf8', timeout: 60_000, env });
+    const output = run.stdout + run.stderr;
+    assert.equal(run.status, 1, output);
+    assert.match(output, /EADDRINUSE/);
+    assert.doesNotMatch(output, /api_started/);
+  } finally {
+    taken.close();
+  }
 });

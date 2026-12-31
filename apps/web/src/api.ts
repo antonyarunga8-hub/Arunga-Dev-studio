@@ -48,7 +48,21 @@ export async function api<T = unknown>(method: string, path: string, body?: unkn
   return json as T;
 }
 
-export const newIdempotencyKey = () => crypto.randomUUID();
+/** Keys of creations that have not succeeded yet, by what they create. */
+const unfinished = new Map<string, string>();
+
+/**
+ * Creates something, at most once: after a failure it may exist all the same (the
+ * answer was lost), so sending the same input again reuses the Idempotency-Key.
+ */
+export async function create<T>(path: string, body: unknown): Promise<T> {
+  const what = `${path} ${JSON.stringify(body)}`;
+  const key = unfinished.get(what) ?? crypto.randomUUID();
+  unfinished.set(what, key);
+  const created = await api<T>('POST', path, body, { 'Idempotency-Key': key });
+  unfinished.delete(what);
+  return created;
+}
 
 // ---- Types mirrored from the API (Phase 1) ---------------------------------
 export interface Settings {

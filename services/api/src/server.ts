@@ -22,7 +22,13 @@ try {
 }
 const { app, services } = createApp(store, config);
 
-const server = app.listen(config.port, () => {
+const server = app.listen(config.port, (err?: Error) => {
+  if (err) {
+    // Such as EADDRINUSE: another process already uses the port.
+    services.log.error('api_start_failed', { port: config.port, err: String(err) });
+    void store.close().finally(() => process.exit(1));
+    return;
+  }
   services.log.info('api_started', {
     port: config.port, env: config.env, database: config.databaseDriver,
     ...(config.databaseDriver === 'sqlite' ? { path: config.databasePath } : { dbName: config.mongodbDbName }),

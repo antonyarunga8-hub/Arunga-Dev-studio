@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react';
 import type { FormEvent } from 'react';
 import { ORG_ROLES, PROJECT_ROLES } from '@arunga/permissions';
-import { api, ApiError, newIdempotencyKey } from '../api.ts';
+import { api, ApiError, create } from '../api.ts';
 import type { AuditEvent, Invitation, Member, Org, Project } from '../api.ts';
 import { useSession } from '../App.tsx';
 import { linkProps, navigate } from '../router.ts';
@@ -26,7 +26,7 @@ function CreateOrgPanel({ first = false }: { first?: boolean }) {
   const { pending, error, run } = useAction();
   async function submit(e: FormEvent) {
     e.preventDefault();
-    const r = await run(() => api<{ organization: Org }>('POST', '/organizations', { name }, { 'Idempotency-Key': newIdempotencyKey() }));
+    const r = await run(() => create<{ organization: Org }>('/organizations', { name }));
     if (r) {
       await refresh();
       navigate(`/orgs/${r.organization.id}`);
@@ -115,7 +115,7 @@ function NewProject({ orgId, onCreated }: { orgId: string; onCreated: (p: Projec
   const { pending, error, run } = useAction();
   async function submit(e: FormEvent) {
     e.preventDefault();
-    const r = await run(() => api<{ project: Project }>('POST', '/projects', { orgId, name, description }, { 'Idempotency-Key': newIdempotencyKey() }));
+    const r = await run(() => create<{ project: Project }>('/projects', { orgId, name, description }));
     if (r) onCreated(r.project);
   }
   return (
@@ -367,13 +367,17 @@ function InviteForm({ orgId, onInvited }: { orgId: string; onInvited: () => void
   const [email, setEmail] = useState('');
   const [orgRole, setOrgRole] = useState('member');
   const [link, setLink] = useState<string | null>(null);
+  const [linkLost, setLinkLost] = useState(false);
   const { pending, error, run } = useAction();
   async function submit(e: FormEvent) {
     e.preventDefault();
     setLink(null);
-    const r = await run(() => api<{ acceptToken: string }>('POST', `/organizations/${orgId}/invitations`, { email, orgRole }, { 'Idempotency-Key': newIdempotencyKey() }));
+    setLinkLost(false);
+    const r = await run(() => create<{ acceptToken?: string }>(`/organizations/${orgId}/invitations`, { email, orgRole }));
     if (r) {
-      setLink(`${location.origin}/invite?token=${encodeURIComponent(r.acceptToken)}`);
+      // Missing when an earlier attempt had succeeded unnoticed: the token is never stored, so it cannot be shown again.
+      if (r.acceptToken) setLink(`${location.origin}/invite?token=${encodeURIComponent(r.acceptToken)}`);
+      else setLinkLost(true);
       setEmail('');
       onInvited();
     }
@@ -386,6 +390,11 @@ function InviteForm({ orgId, onInvited }: { orgId: string; onInvited: () => void
       </Field>
       <ErrorBox error={error} />
       <button className="btn btn-primary full" disabled={pending}>Create invitation</button>
+      {linkLost && (
+        <div className="alert alert-info" role="status">
+          <strong>This invitation was already created</strong> by an earlier attempt whose answer was lost, and its one-time link cannot be shown again. Revoke it and invite the person again to get a new link.
+        </div>
+      )}
       {link && (
         <div className="alert alert-info" role="status">
           <strong>No email provider is configured.</strong> Share this one-time link with the invitee yourself. It is shown only once.

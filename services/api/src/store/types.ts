@@ -75,6 +75,8 @@ export class ClaimLostError extends Error {}
  */
 export type MembershipChange = 'ok' | 'stale' | 'last_owner';
 
+export type InvitationResult = 'ok' | 'duplicate' | 'inviter_left' | 'stale';
+
 export interface OrgRemoval {
   /** 'sole_project_owner': the member is the only owner of `projects`; nothing was changed. */
   result: MembershipChange | 'sole_project_owner';
@@ -107,7 +109,7 @@ export interface Store {
    */
   changePassword(userId: string, verifiedHash: string, hash: string, keepSessionId: string | null, now: string, fx?: Effects): Promise<boolean>;
   setPlatformRole(userId: string, role: string | null, now: string, fx?: Effects): Promise<void>;
-  /** Changes the status if it is still `from`. Leaving 'active' also revokes every session. */
+  /** Changes the status if it is still `from`. Leaving 'active' also revokes every session and the pending invitations they sent. */
   setUserStatus(userId: string, from: string, to: string, now: string, fx?: Effects): Promise<boolean>;
 
   // sessions
@@ -145,8 +147,11 @@ export interface Store {
   isEmailOrgMember(orgId: string, email: string): Promise<boolean>;
 
   // invitations
-  /** Refused if the inviter has left the organization or the same invitation is already pending. */
-  insertInvitation(i: InvitationRow, fx?: Effects): Promise<'ok' | 'duplicate' | 'inviter_left'>;
+  /**
+   * Refused, changing nothing, unless the inviter is active and still has `inviterRole`, the role the caller
+   * authorised against ('inviter_left', 'stale'), and if the same invitation is already pending ('duplicate').
+   */
+  insertInvitation(i: InvitationRow, inviterRole: string, fx?: Effects): Promise<InvitationResult>;
   getInvitation(id: string): Promise<InvitationRow | null>;
   getInvitationByTokenHash(hash: string): Promise<InvitationRow | null>;
   listOrgInvitations(orgId: string): Promise<InvitationRow[]>;

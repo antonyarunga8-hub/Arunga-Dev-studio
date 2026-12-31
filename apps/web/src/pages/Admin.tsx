@@ -107,7 +107,7 @@ function AccountAccess() {
   async function change(e: FormEvent) {
     e.preventDefault();
     const action = account!.status === 'active' ? 'suspend' : 'reinstate';
-    if (action === 'suspend' && !confirm(`Suspend ${account!.email}? They are signed out everywhere and cannot sign in.`)) return;
+    if (action === 'suspend' && !confirm(`Suspend ${account!.email}? They are signed out everywhere, cannot sign in, and the pending invitations they sent are withdrawn.`)) return;
     const r = await run(() => api<{ user: Account }>('POST', `/admin/users/${account!.id}/${action}`, { reason }));
     if (r) { setAccount(r.user); setReason(''); }
   }
