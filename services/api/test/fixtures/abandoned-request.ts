@@ -1,5 +1,6 @@
 // Run by stabilisation.test.ts (P0-3): a client disconnects mid-request and the
-// idempotency record then cannot be written. The server must keep serving.
+// change, its idempotency record and the release of its key then all fail. The
+// server must keep serving.
 import type { AddressInfo } from 'node:net';
 import { createApp } from '../../src/app.ts';
 import { loadConfig } from '../../src/config.ts';
@@ -7,13 +8,13 @@ import { SqliteStore } from '../../src/store/sqlite.ts';
 
 const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
 const store = new SqliteStore(':memory:');
-const fail = async () => { await wait(20); throw new Error('replay write failed'); };
+const fail = async () => { await wait(20); throw new Error('write failed'); };
 const slow = new Proxy(store, {
   get(target, key) {
-    if (key === 'putIdempotency' || key === 'finishIdempotency') return fail;
+    if (key === 'releaseIdempotency') return fail;
     const value = Reflect.get(target, key, target);
     if (typeof value !== 'function') return value;
-    return key === 'createOrgWithOwner' ? async (...a: unknown[]) => { await wait(150); return value.apply(target, a); } : value.bind(target);
+    return key === 'createOrgWithOwner' ? async (...a: unknown[]) => { await wait(150); return fail(...a as []); } : value.bind(target);
   },
 });
 const server = createApp(slow, loadConfig({ env: 'test', logLevel: 'silent' })).app.listen(0, '127.0.0.1');

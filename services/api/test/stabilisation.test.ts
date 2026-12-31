@@ -354,3 +354,145 @@ test('P2-8: an administrator can suspend and reinstate an account', async () => 
   assert.deepEqual(events.filter((e) => e.target_id === u.id && e.outcome === 'success').map((e) => [e.action, JSON.parse(e.metadata_json).reason]),
     [['admin.user.read', undefined], ['admin.user.suspend', 'Abuse report'], ['admin.user.reinstate', 'Resolved']]);
 });
+
+// ---- Phase 1D findings
+
+/** The three routes that accept an Idempotency-Key, with the store method that makes the change. */
+async function idempotentRoutes(store: Store, u: TestUser, orgId: string) {
+  const count = async (table: 'organizations' | 'projects' | 'invitations', where: object) => (await store.debugFind(table, where as never)).length;
+  return [
+    { method: 'createOrgWithOwner', send: (app: TestUser, key: string) => post(app, '/organizations', { name: `Org ${key}` }, { 'Idempotency-Key': key }), saved: (key: string) => count('organizations', { name: `Org ${key}` }) },
+    { method: 'createProjectWithOwner', send: (app: TestUser, key: string) => post(app, '/projects', { orgId, name: `Project ${key}` }, { 'Idempotency-Key': key }), saved: (key: string) => count('projects', { name: `Project ${key}` }) },
+    { method: 'insertInvitation', send: (app: TestUser, key: string) => post(app, `/organizations/${orgId}/invitations`, { email: `${key}@arunga.test` }, { 'Idempotency-Key': key }), saved: (key: string) => count('invitations', { email: `${key}@arunga.test` }) },
+  ].map((r) => ({ ...r, as: u }));
+}
+const dbDown = () => new Error('database is not open');
+
+test('1D-2: a retry never repeats a change whose first answer was lost to a database failure', async () => {
+  const { store, config } = await makeApp({ logLevel: 'silent' });
+  let failing: 'before' | 'after' | null = null;
+  // Fails once: before the change is saved, or after, as when the connection drops during a commit.
+  const failOnce = (name: string) => async (...args: never[]) => {
+    const when = failing;
+    failing = null;
+    if (when === 'before') throw dbDown();
+    const out = await (Reflect.get(store, name) as (...a: never[]) => Promise<unknown>).apply(store, args);
+    if (when === 'after') throw dbDown();
+    return out;
+  };
+  const app = createApp(withOverrides(store, Object.fromEntries(['createOrgWithOwner', 'createProjectWithOwner', 'insertInvitation'].map((m) => [m, failOnce(m)]))), config).app;
+  const u = await signUp(app);
+  const org = await createOrg(u);
+  for (const { method, send, saved } of await idempotentRoutes(store, u, org.id)) {
+    for (const when of ['before', 'after'] as const) {
+      const key = `${when}-${method}`.toLowerCase();
+      failing = when;
+      assert.equal((await send(u, key)).status, 503, key);
+      assert.equal(await saved(key), when === 'after' ? 1 : 0, key);
+      const retry = await send(u, key);
+      assert.equal(retry.status, 201, `${key}: ${JSON.stringify(retry.body)}`);
+      assert.equal(retry.headers['idempotent-replayed'], when === 'after' ? 'true' : undefined, key);
+      assert.equal(await saved(key), 1, key);
+    }
+  }
+});
+
+test('1D-2: once a change is saved, its answer needs no further reads', async () => {
+  const { store, config } = await makeApp({ logLevel: 'silent' });
+  let saved = false;
+  const marks = (name: string) => async (...args: never[]) => {
+    const out = await (Reflect.get(store, name) as (...a: never[]) => Promise<unknown>).apply(store, args);
+    saved = true;
+    return out;
+  };
+  const failsAfterwards = (name: string) => async (...args: never[]) => {
+    if (saved) throw dbDown();
+    return (Reflect.get(store, name) as (...a: never[]) => Promise<unknown>).apply(store, args);
+  };
+  const app = createApp(withOverrides(store, {
+    ...Object.fromEntries(['createOrgWithOwner', 'createProjectWithOwner', 'insertInvitation'].map((m) => [m, marks(m)])),
+    ...Object.fromEntries(['getOrg', 'getProject', 'getInvitation'].map((m) => [m, failsAfterwards(m)])),
+  }), config).app;
+  const u = await signUp(app);
+  const org = await createOrg(u);
+  for (const { method, send } of await idempotentRoutes(store, u, org.id)) {
+    saved = false;
+    const res = await send(u, method.toLowerCase());
+    assert.equal(res.status, 201, `${method}: ${JSON.stringify(res.body)}`);
+  }
+});
+
+test('1D-2: a request that has lost its Idempotency-Key saves nothing', async () => {
+  const { app, store } = await makeApp({ logLevel: 'silent' });
+  const u = await signUp(app);
+  const org = await createOrg(u);
+  const reserve = store.reserveIdempotency.bind(store);
+  // Another request takes the key over (as after a five-minute stall) while this one is running.
+  store.reserveIdempotency = async (claim, staleBefore) => {
+    const prior = await reserve(claim, staleBefore);
+    await store.releaseIdempotency(claim);
+    await reserve({ ...claim, created_at: '2099-01-01T00:00:00.000Z' }, staleBefore);
+    return prior;
+  };
+  for (const { method, send, saved } of await idempotentRoutes(store, u, org.id)) {
+    const key = method.toLowerCase();
+    const res = await send(u, key);
+    assert.equal(res.status, 409, `${key}: ${JSON.stringify(res.body)}`);
+    assert.equal(await saved(key), 0, key);
+    assert.equal((await store.getIdempotency(u.id, key))!.created_at, '2099-01-01T00:00:00.000Z', 'the other request keeps the key');
+  }
+});
+
+const OLD = 'correct-horse-battery-staple';
+const NEW = 'a-completely-new-password';
+
+test('1D-3: signing in with the old password while it is being changed leaves no session', async () => {
+  const { app, store, config } = await makeApp();
+  const u = await signUp(app);
+  // The password changes after the sign-in has read the account.
+  let interrupt: (() => Promise<unknown>) | null = null;
+  const slow = createApp(overlapping(store, async (method) => {
+    if (method !== 'getUserByEmail' || !interrupt) return;
+    const run = interrupt;
+    interrupt = null;
+    await run();
+  }), config).app;
+  const login = (password: string) => request(slow).post('/api/v1/auth/login').send({ email: u.email, password, client: 'mobile' });
+  interrupt = async () => assert.equal((await post(u, '/auth/password', { currentPassword: OLD, newPassword: NEW })).status, 204);
+  const res = await login(OLD);
+  assert.equal(res.status, 401);
+  assert.equal(res.headers['set-cookie'], undefined);
+  assert.equal((await store.listActiveSessions(u.id, new Date().toISOString())).length, 1, 'only the session that changed the password');
+  assert.equal((await login(NEW)).status, 200);
+
+  // The same for an account that is suspended meanwhile, even once it is reinstated.
+  interrupt = () => store.setUserStatus(u.id, 'active', 'suspended', new Date().toISOString());
+  assert.equal((await login(NEW)).status, 401);
+  await store.setUserStatus(u.id, 'suspended', 'active', new Date().toISOString());
+  assert.equal((await store.listActiveSessions(u.id, new Date().toISOString())).length, 0);
+});
+
+test('1D-3: sign-ins and a password change at the same moment never leave an old-password session', async () => {
+  const { app, store } = await makeApp();
+  const u = await signUp(app);
+  const login = () => request(app).post('/api/v1/auth/login').send({ email: u.email, password: OLD, client: 'mobile' }).then((r) => r);
+  const [changed, ...logins] = await Promise.all([post(u, '/auth/password', { currentPassword: OLD, newPassword: NEW }).then((r) => r), login(), login(), login()]);
+  assert.equal(changed.status, 204);
+  for (const l of logins) assert.ok([200, 401].includes(l.status), String(l.status));
+  for (const l of logins.filter((x) => x.status === 200)) {
+    assert.equal((await request(app).get('/api/v1/users/me').set('Authorization', `Bearer ${l.body.accessToken}`)).status, 401);
+  }
+  assert.equal((await store.listActiveSessions(u.id, new Date().toISOString())).length, 1);
+});
+
+test('1D-3: of two password changes made with the same old password, only one succeeds', async () => {
+  const { store, config } = await makeApp();
+  const app = createApp(overlapping(store), config).app;
+  const u = await signUp(app);
+  const other = await request(app).post('/api/v1/auth/login').send({ email: u.email, password: OLD, client: 'mobile' });
+  const results = await Promise.all([
+    post(u, '/auth/password', { currentPassword: OLD, newPassword: NEW }).then((r) => r.status),
+    request(app).post('/api/v1/auth/password').set('Authorization', `Bearer ${other.body.accessToken}`).send({ currentPassword: OLD, newPassword: 'someone-elses-password' }).then((r) => r.status),
+  ]);
+  assert.deepEqual(results.sort(), [204, 401]);
+});

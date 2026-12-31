@@ -101,14 +101,16 @@ export function authRouter(s: Services): Router {
       const ok = user
         ? await verifyPassword(body.password, user.password_hash)
         : (await verifyPassword(body.password, await DUMMY_HASH_PROMISE), false);
-      if (!user || !ok || user.status !== 'active') {
+      const refuse = async () => {
         await audit(s.store, req, { action: 'auth.login', outcome: 'failure', actorUserId: user?.id ?? null, metadata: { reason: 'invalid_credentials' } });
-        throw new AppError(401, 'UNAUTHENTICATED', 'Invalid email or password');
-      }
+        return new AppError(401, 'UNAUTHENTICATED', 'Invalid email or password');
+      };
+      if (!user || !ok || user.status !== 'active') throw await refuse();
       const sess = newSession(s, req, res, user.id);
-      await s.store.insertSession(sess.row, {
+      const signedIn = await s.store.insertSession(sess.row, user.password_hash, {
         audit: [auditRow(req, { action: 'auth.login', actorUserId: user.id, targetType: 'session', targetId: sess.row.id, metadata: { client: body.client } })],
       });
+      if (!signedIn) throw await refuse(); // the password or status changed while it was being checked
       sess.setCookie();
       res.json({
         user: publicUser(user),
@@ -171,12 +173,14 @@ export function authRouter(s: Services): Router {
     body: z.object({ currentPassword: z.string().min(1).max(256), newPassword: password }),
     handler: async (req, res, { body }) => {
       const user = (await s.store.getUserById(req.ctx.user!.id))!;
-      if (!(await verifyPassword(body.currentPassword, user.password_hash))) {
+      const refuse = async () => {
         await audit(s.store, req, { action: 'auth.password.change', outcome: 'failure' });
-        throw new AppError(401, 'UNAUTHENTICATED', 'Current password is incorrect');
-      }
+        return new AppError(401, 'UNAUTHENTICATED', 'Current password is incorrect');
+      };
+      if (!(await verifyPassword(body.currentPassword, user.password_hash))) throw await refuse();
       const hash = await hashPassword(body.newPassword);
-      await s.store.changePassword(user.id, hash, req.ctx.sessionId, nowIso(), { audit: [auditRow(req, { action: 'auth.password.change', targetType: 'user', targetId: user.id })] });
+      const changed = await s.store.changePassword(user.id, user.password_hash, hash, req.ctx.sessionId, nowIso(), { audit: [auditRow(req, { action: 'auth.password.change', targetType: 'user', targetId: user.id })] });
+      if (!changed) throw await refuse(); // changed by another request meanwhile
       res.status(204).end();
     },
   });

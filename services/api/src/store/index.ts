@@ -10,7 +10,7 @@ export type { Store } from './types.ts';
 export function isDatabaseUnavailable(err: unknown): boolean {
   if (err instanceof MongoNetworkError || err instanceof MongoServerSelectionError) return true;
   if (err instanceof MongoDriverError && /^Mongo(NotConnected|TopologyClosed|ClientClosed|WaitQueueTimeout)Error$/.test(err.name)) return true;
-  if (err instanceof MongoError && (err.hasErrorLabel('TransientTransactionError') || err.hasErrorLabel('RetryableWriteError'))) return true;
+  if (err instanceof MongoError && (err.hasErrorLabel('TransientTransactionError') || err.hasErrorLabel('RetryableWriteError') || err.hasErrorLabel('UnknownTransactionCommitResult'))) return true;
   // node:sqlite: closed, or locked by another process for longer than busy_timeout.
   return err instanceof Error && /database is (not open|locked)/.test(err.message);
 }

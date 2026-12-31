@@ -3,7 +3,7 @@
 // apart from normal application writes.
 import { all, one, openDatabase, run, tx } from '../db/database.ts';
 import type { Db } from '../db/database.ts';
-import { DuplicateKeyError, KEYS, REQUEST_LOG_MAX_ROWS, TABLES, retentionCutoff } from './types.ts';
+import { ClaimLostError, DuplicateKeyError, KEYS, REQUEST_LOG_MAX_ROWS, TABLES, retentionCutoff } from './types.ts';
 import type {
   AuditFilter, AuditRow, Effects, IdempotencyRow, InvitationRow, MembershipChange, MemberView, NotificationRow, OrgRemoval, OrgRow, ProjectRow,
   RequestLogFilter, RequestLogRow, Row, SessionRow, Store, TableName, UserRow,
@@ -46,8 +46,12 @@ export class SqliteStore implements Store {
   }
   private apply(fx?: Effects) {
     if (fx?.session) insert(this.db, 'sessions', { ...fx.session });
+    if (fx?.replay) this.completeClaim(fx.replay);
     for (const n of fx?.notify ?? []) insert(this.db, 'notifications', { ...n });
     for (const e of fx?.audit ?? []) insert(this.db, 'audit_events', { ...e });
+  }
+  private completeClaim(r: IdempotencyRow) {
+    if (!this.update('UPDATE idempotency_keys SET status = ?, response_json = ? WHERE user_id = ? AND idem_key = ? AND status = 0 AND created_at = ?', r.status, r.response_json, r.user_id, r.idem_key, r.created_at)) throw new ClaimLostError();
   }
   private update(sql: string, ...params: unknown[]) { return Number(run(this.db, sql, ...params).changes) > 0; }
   private isOrgMember(orgId: string, userId: string) { return !!one(this.db, 'SELECT 1 FROM org_members WHERE org_id = ? AND user_id = ?', orgId, userId); }
@@ -76,11 +80,12 @@ export class SqliteStore implements Store {
   updateUserProfile(id: string, displayName: string, settingsJson: string, now: string, fx?: Effects) {
     return this.change(() => { run(this.db, 'UPDATE users SET display_name = ?, settings_json = ?, updated_at = ? WHERE id = ?', displayName, settingsJson, now, id); }, fx);
   }
-  changePassword(userId: string, hash: string, keepSessionId: string | null, now: string, fx?: Effects) {
+  changePassword(userId: string, verifiedHash: string, hash: string, keepSessionId: string | null, now: string, fx?: Effects) {
     return this.change(() => {
-      run(this.db, 'UPDATE users SET password_hash = ?, updated_at = ? WHERE id = ?', hash, now, userId);
+      if (!this.update("UPDATE users SET password_hash = ?, updated_at = ? WHERE id = ? AND password_hash = ? AND status = 'active'", hash, now, userId, verifiedHash)) return false;
       run(this.db, 'UPDATE sessions SET revoked_at = ? WHERE user_id = ? AND id IS NOT ? AND revoked_at IS NULL', now, userId, keepSessionId);
-    }, fx);
+      return true;
+    }, fx, Boolean);
   }
   setPlatformRole(userId: string, role: string | null, now: string, fx?: Effects) {
     return this.change(() => { run(this.db, 'UPDATE users SET platform_role = ?, updated_at = ? WHERE id = ?', role, now, userId); }, fx);
@@ -94,7 +99,13 @@ export class SqliteStore implements Store {
   }
 
   // ---- sessions
-  insertSession(s: SessionRow, fx?: Effects) { return this.change(() => insert(this.db, 'sessions', { ...s }), fx); }
+  insertSession(s: SessionRow, verifiedHash: string, fx?: Effects) {
+    return this.change(() => {
+      if (!one(this.db, "SELECT 1 FROM users WHERE id = ? AND password_hash = ? AND status = 'active'", s.user_id, verifiedHash)) return false;
+      insert(this.db, 'sessions', { ...s });
+      return true;
+    }, fx, Boolean);
+  }
   findSessionByTokenHash(tokenHash: string) {
     return wrap(() => {
       const session = one<SessionRow>(this.db, 'SELECT * FROM sessions WHERE token_hash = ?', tokenHash);
@@ -350,9 +361,6 @@ export class SqliteStore implements Store {
       if (!held) insert(this.db, 'idempotency_keys', { ...r });
       return held ?? null;
     }));
-  }
-  finishIdempotency(r: IdempotencyRow, status: number, responseJson: string) {
-    return wrap(() => { run(this.db, 'UPDATE idempotency_keys SET status = ?, response_json = ? WHERE user_id = ? AND idem_key = ? AND status = 0 AND created_at = ?', status, responseJson, r.user_id, r.idem_key, r.created_at); });
   }
   releaseIdempotency(r: IdempotencyRow) {
     return wrap(() => { run(this.db, 'DELETE FROM idempotency_keys WHERE user_id = ? AND idem_key = ? AND status = 0 AND created_at = ?', r.user_id, r.idem_key, r.created_at); });

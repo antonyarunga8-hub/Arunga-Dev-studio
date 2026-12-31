@@ -9,7 +9,7 @@
 import { isDeepStrictEqual } from 'node:util';
 import { MongoClient, MongoServerError } from 'mongodb';
 import type { ClientSession, Collection, Db, Document, Filter, IndexDescription } from 'mongodb';
-import { DuplicateKeyError, KEYS, REQUEST_LOG_MAX_ROWS, TABLES, retentionCutoff } from './types.ts';
+import { ClaimLostError, DuplicateKeyError, KEYS, REQUEST_LOG_MAX_ROWS, TABLES, retentionCutoff } from './types.ts';
 import type {
   AuditFilter, AuditRow, Effects, IdempotencyRow, InvitationRow, MembershipChange, MemberView, NotificationRow, OrgRemoval, OrgRow, ProjectRow,
   RequestLogFilter, RequestLogRow, Row, SessionRow, Store, TableName, UserRow,
@@ -252,8 +252,17 @@ export class MongoStore implements Store {
   }
   private async apply(session: ClientSession, fx?: Effects) {
     if (fx?.session) await this.ins('sessions', { ...fx.session }, session);
+    if (fx?.replay) await this.completeClaim(session, fx.replay);
     for (const n of fx?.notify ?? []) await this.ins('notifications', { ...n }, session);
     for (const e of fx?.audit ?? []) await this.ins('audit_events', { ...e }, session);
+  }
+  private async completeClaim(session: ClientSession, r: IdempotencyRow) {
+    const done = await this.c('idempotency_keys').updateOne(
+      { user_id: r.user_id, idem_key: r.idem_key, status: 0, created_at: r.created_at },
+      { $set: { status: r.status, response_json: r.response_json } },
+      { session },
+    );
+    if (!done.matchedCount) throw new ClaimLostError();
   }
   /**
    * Checks that a membership (optionally with a role) exists and writes to it, so
@@ -312,15 +321,17 @@ export class MongoStore implements Store {
       await this.c('users').updateOne({ _id: id }, { $set: { display_name: displayName, settings_json: settingsJson, updated_at: now } }, { session });
     }, fx);
   }
-  changePassword(userId: string, hash: string, keepSessionId: string | null, now: string, fx?: Effects) {
+  changePassword(userId: string, verifiedHash: string, hash: string, keepSessionId: string | null, now: string, fx?: Effects) {
     return this.change(async (session) => {
-      await this.c('users').updateOne({ _id: userId }, { $set: { password_hash: hash, updated_at: now } }, { session });
+      const changed = await this.c('users').updateOne({ _id: userId, password_hash: verifiedHash, status: 'active' }, { $set: { password_hash: hash, updated_at: now } }, { session });
+      if (!changed.matchedCount) return false;
       await this.c('sessions').updateMany(
         { user_id: userId, revoked_at: null, ...(keepSessionId ? { _id: { $ne: keepSessionId } } : {}) },
         { $set: { revoked_at: now } },
         { session },
       );
-    }, fx);
+      return true;
+    }, fx, Boolean);
   }
   setPlatformRole(userId: string, role: string | null, now: string, fx?: Effects) {
     return this.change(async (session) => {
@@ -337,7 +348,15 @@ export class MongoStore implements Store {
   }
 
   // ---- sessions
-  insertSession(s: SessionRow, fx?: Effects) { return this.change((session) => this.ins('sessions', { ...s }, session), fx); }
+  insertSession(s: SessionRow, verifiedHash: string, fx?: Effects) {
+    return this.change(async (session) => {
+      // Writes to the account, so a concurrent password change or suspension conflicts instead of missing this session.
+      const held = await this.c('users').updateOne({ _id: s.user_id, password_hash: verifiedHash, status: 'active' }, { $inc: { _lock: 1 } }, { session });
+      if (!held.matchedCount) return false;
+      await this.ins('sessions', { ...s }, session);
+      return true;
+    }, fx, Boolean);
+  }
   async findSessionByTokenHash(tokenHash: string) {
     const session = await this.findOne<SessionRow>('sessions', { token_hash: tokenHash });
     if (!session) return null;
@@ -608,9 +627,6 @@ export class MongoStore implements Store {
       // Gone again: its request was refused and gave the key back. Report it as still in progress.
       return (await this.getIdempotency(r.user_id, r.idem_key)) ?? r;
     }
-  }
-  async finishIdempotency(r: IdempotencyRow, status: number, responseJson: string) {
-    await this.c('idempotency_keys').updateOne({ user_id: r.user_id, idem_key: r.idem_key, status: 0, created_at: r.created_at }, { $set: { status, response_json: responseJson } });
   }
   async releaseIdempotency(r: IdempotencyRow) {
     await this.c('idempotency_keys').deleteOne({ user_id: r.user_id, idem_key: r.idem_key, status: 0, created_at: r.created_at });

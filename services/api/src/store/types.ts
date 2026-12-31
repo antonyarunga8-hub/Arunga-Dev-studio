@@ -58,10 +58,15 @@ export interface Effects {
   audit?: AuditRow[];
   notify?: NotificationRow[];
   session?: SessionRow;
+  /** The answer for retries: completes the claim made by `reserveIdempotency`. Throws ClaimLostError if it is gone. */
+  replay?: IdempotencyRow;
 }
 
 /** Thrown by stores when a unique constraint is violated (mapped to HTTP 409). */
 export class DuplicateKeyError extends Error {}
+
+/** Thrown when a request's Idempotency-Key now belongs to another request. Nothing was changed. */
+export class ClaimLostError extends Error {}
 
 /**
  * Result of changing or removing a membership. Nothing is written unless 'ok'.
@@ -96,14 +101,21 @@ export interface Store {
   getUserByEmail(email: string): Promise<UserRow | null>;
   insertUser(u: UserRow, fx?: Effects): Promise<void>;
   updateUserProfile(id: string, displayName: string, settingsJson: string, now: string, fx?: Effects): Promise<void>;
-  /** Sets the hash and revokes every other active session of the user, atomically. */
-  changePassword(userId: string, hash: string, keepSessionId: string | null, now: string, fx?: Effects): Promise<void>;
+  /**
+   * Sets the hash and revokes every other active session of the user, atomically. Returns false, changing
+   * nothing, if the account is not active or its hash is no longer `verifiedHash`.
+   */
+  changePassword(userId: string, verifiedHash: string, hash: string, keepSessionId: string | null, now: string, fx?: Effects): Promise<boolean>;
   setPlatformRole(userId: string, role: string | null, now: string, fx?: Effects): Promise<void>;
   /** Changes the status if it is still `from`. Leaving 'active' also revokes every session. */
   setUserStatus(userId: string, from: string, to: string, now: string, fx?: Effects): Promise<boolean>;
 
   // sessions
-  insertSession(s: SessionRow, fx?: Effects): Promise<void>;
+  /**
+   * Saves the session of someone who signed in. Returns false, changing nothing, if the account is not
+   * active or its password hash is no longer `verifiedHash`, the one the password was checked against.
+   */
+  insertSession(s: SessionRow, verifiedHash: string, fx?: Effects): Promise<boolean>;
   findSessionByTokenHash(tokenHash: string): Promise<{ session: SessionRow; user: UserRow } | null>;
   touchSession(id: string, now: string): Promise<void>;
   revokeSession(id: string, now: string, fx?: Effects): Promise<void>;
@@ -186,9 +198,7 @@ export interface Store {
    * by a stopped process and is taken over.
    */
   reserveIdempotency(r: IdempotencyRow, staleBefore: string): Promise<IdempotencyRow | null>;
-  /** Stores the response of the reservation `r`. */
-  finishIdempotency(r: IdempotencyRow, status: number, responseJson: string): Promise<void>;
-  /** Gives the key back after a request that changed nothing. */
+  /** Gives the key back after a failed request. Does nothing if the claim was completed (`Effects.replay`). */
   releaseIdempotency(r: IdempotencyRow): Promise<void>;
 
   /**

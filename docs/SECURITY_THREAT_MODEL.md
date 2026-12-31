@@ -14,10 +14,10 @@ User credentials; session tokens; organization/project data and membership; audi
 |---|---|---|---|---|---|
 | 1 | Spoofing | Credential stuffing / brute force | Per-IP auth rate limit; scrypt; generic error; failures audited | auth.test.ts | Per-account lockout, MFA, passkeys (R-109); distributed limiter |
 | 2 | Spoofing | Session theft via XSS | HttpOnly cookie; React escaping; helmet CSP on API; CSRF token kept in memory only | auth.test.ts | Production CSP on web host |
-| 3 | Spoofing | Stolen session after password change | Password change revokes other sessions | auth.test.ts | Login notifications |
+| 3 | Spoofing | Stolen session after password change | Password change revokes other sessions; a sign-in or second password change that overlaps it, or a suspension, is refused (the hash and status are rechecked in the same transaction) | auth/stabilisation tests | Login notifications |
 | 4 | Tampering | CSRF | SameSite=Lax + per-session CSRF token + Origin allow-list | auth.test.ts | — |
 | 5 | Tampering | Lost update | Optimistic concurrency (`version`) on org/project edits | projects.test.ts | — |
-| 6 | Tampering | Duplicate creates on retry | Idempotency-Key with request hash, claimed before the work starts; kept 48 hours | projects/stabilisation tests | — |
+| 6 | Tampering | Duplicate creates on retry | Idempotency-Key with request hash, claimed before the work starts and completed in the same transaction as the change; kept 48 hours | projects/stabilisation tests | The web client makes a new key for every submit, so clicking again after an error is not recognised as a retry |
 | 7 | Repudiation | Actions without trace | Append-only audit for every mutation and every denial, with request ID. A change and its audit entry are saved together or not at all. Administrators' reads of user activity are audited. Kept for 1 year | projects/tenancy/stabilisation tests | Hash-chained audit, off-host copy |
 | 8 | Info disclosure | Cross-tenant access / enumeration | Resource-level checks; 404 for invisible resources | tenancy.test.ts | Re-run on every new route (test pattern established) |
 | 9 | Info disclosure | Secrets in logs/audit | Key-based redaction in logger and audit metadata; no bodies in request log | auth/admin tests | Pattern-based secret scanning of values |
@@ -75,3 +75,15 @@ Each defect was reproduced before it was fixed, and has a test in `stabilisation
 | No way to block an account | Administrators can suspend and reinstate accounts; suspension ends every session |
 | Database outages were reported as 500, and liveness depended on the database | 503 with `Retry-After`; liveness is independent |
 | An expired session showed errors instead of the sign-in page; a malformed address blanked the app; fast switching showed another organization's data | Fixed in the web client |
+
+## Phase 1D findings (2026-12-30)
+
+Found by the Phase 1D review, reproduced, then fixed. Tests: `request-log.test.ts` and the `1D-` tests in `stabilisation.test.ts`, passed on SQLite and MongoDB.
+
+| Finding | Fix |
+|---|---|
+| Rate-limited requests could fill the database through the request log | See row 11 |
+| A database failure just after a change was saved gave its `Idempotency-Key` back, so a retry repeated the change | The answer is saved in the same transaction as the change, and no reads follow it |
+| Signing in with the old password during a password change or suspension left a session that survived it; two overlapping password changes could both use the old password | See row 3 |
+
+Still open, all low: an administrator demoted while a request is running can still send that invitation; invitations sent by a suspended person keep working; a server whose port is in use reports that it started.

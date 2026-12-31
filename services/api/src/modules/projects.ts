@@ -5,7 +5,7 @@ import { DuplicateKeyError } from '../store/types.ts';
 import type { Services } from '../lib/context.ts';
 import { newId, nowIso } from '../lib/crypto.ts';
 import { AppError, assertMembershipChanged, conflict, forbidden, invalid, notFound } from '../lib/errors.ts';
-import { route } from '../lib/route.ts';
+import { replayOf, route } from '../lib/route.ts';
 import { SLUG_RE, slugify } from '../lib/slug.ts';
 import { orgRoleOf, projectAccess, requireOrg, requireProject } from './access.ts';
 import { auditRow } from './audit.ts';
@@ -53,12 +53,15 @@ export function projectsRouter(s: Services): Router {
       }
       const id = newId();
       const now = nowIso();
+      const project = {
+        id, org_id: body.orgId, name: body.name, slug, description: body.description, status: 'active',
+        created_by: req.ctx.user!.id, created_at: now, updated_at: now, version: 1,
+      };
+      const payload = { project: projectJson(project, { myRole: 'owner' }) };
       let created: boolean;
       try {
-        created = await db.createProjectWithOwner({
-          id, org_id: body.orgId, name: body.name, slug, description: body.description, status: 'active',
-          created_by: req.ctx.user!.id, created_at: now, updated_at: now, version: 1,
-        }, req.ctx.user!.id, now, {
+        created = await db.createProjectWithOwner(project, req.ctx.user!.id, now, {
+          replay: replayOf(res, 201, payload),
           audit: [auditRow(req, { action: 'project.create', orgId: body.orgId, projectId: id, targetType: 'project', targetId: id, metadata: { name: body.name, slug } })],
         });
       } catch (err) {
@@ -66,7 +69,7 @@ export function projectsRouter(s: Services): Router {
         throw err;
       }
       if (!created) throw notFound('Organization');
-      res.status(201).json({ project: projectJson((await db.getProject(id))!, { myRole: 'owner' }) });
+      res.status(201).json(payload);
     },
   });
 

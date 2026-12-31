@@ -5,7 +5,7 @@ import { DuplicateKeyError } from '../store/types.ts';
 import type { Services } from '../lib/context.ts';
 import { newId, newToken, nowIso, sha256 } from '../lib/crypto.ts';
 import { AppError, assertMembershipChanged, conflict, forbidden, invalid, notFound } from '../lib/errors.ts';
-import { route } from '../lib/route.ts';
+import { replayOf, route } from '../lib/route.ts';
 import { SLUG_RE, slugify } from '../lib/slug.ts';
 import { requireOrg, requireProject } from './access.ts';
 import { audit, auditRow, auditRowToJson } from './audit.ts';
@@ -59,17 +59,18 @@ export function organizationsRouter(s: Services): Router {
       }
       const id = newId();
       const now = nowIso();
+      const org = { id, name: body.name, slug, status: 'active', created_by: req.ctx.user!.id, created_at: now, updated_at: now, version: 1 };
+      const payload = { organization: orgJson(org, 'owner') };
       try {
         await db.createOrgWithOwner(
-          { id, name: body.name, slug, status: 'active', created_by: req.ctx.user!.id, created_at: now, updated_at: now, version: 1 },
-          req.ctx.user!.id, now,
-          { audit: [auditRow(req, { action: 'org.create', orgId: id, targetType: 'organization', targetId: id, metadata: { name: body.name, slug } })] },
+          org, req.ctx.user!.id, now,
+          { replay: replayOf(res, 201, payload), audit: [auditRow(req, { action: 'org.create', orgId: id, targetType: 'organization', targetId: id, metadata: { name: body.name, slug } })] },
         );
       } catch (err) {
         if (err instanceof DuplicateKeyError) throw conflict('Organization slug is already taken', { field: 'slug' });
         throw err;
       }
-      res.status(201).json({ organization: orgJson((await db.getOrg(id))!, 'owner') });
+      res.status(201).json(payload);
     },
   });
 
@@ -186,12 +187,19 @@ export function organizationsRouter(s: Services): Router {
       const id = newId();
       const now = new Date();
       const invitee = await db.getUserByEmail(body.email);
-      const created = await db.insertInvitation({
+      const invitation = {
         id, org_id: orgId, project_id: body.projectId ?? null, email: body.email, org_role: body.orgRole,
         project_role: body.projectRole ?? null, token_hash: sha256(token), status: 'pending', invited_by: req.ctx.user!.id,
         created_at: now.toISOString(), expires_at: new Date(now.getTime() + INVITE_TTL_DAYS * 86_400_000).toISOString(),
         accepted_by: null, accepted_at: null,
-      }, {
+      };
+      const payload = {
+        invitation: inviteJson(invitation),
+        acceptToken: token,
+        delivery: 'manual', // No email provider configured; share the token/link yourself.
+      };
+      const created = await db.insertInvitation(invitation, {
+        replay: replayOf(res, 201, payload),
         audit: [auditRow(req, { action: 'invitation.create', orgId, projectId: body.projectId, targetType: 'invitation', targetId: id, metadata: { email: body.email, orgRole: body.orgRole, projectRole: body.projectRole } })],
         notify: invitee ? [notificationRow(invitee.id, {
           kind: 'invitation.received', title: `You were invited to ${a.org.name}`,
@@ -200,11 +208,7 @@ export function organizationsRouter(s: Services): Router {
       });
       if (created === 'duplicate') throw conflict('A pending invitation already exists for this email');
       if (created === 'inviter_left') throw notFound('Organization');
-      res.status(201).json({
-        invitation: inviteJson((await db.getInvitation(id))!),
-        acceptToken: token,
-        delivery: 'manual', // No email provider configured; share the token/link yourself.
-      });
+      res.status(201).json(payload);
     },
   });
 

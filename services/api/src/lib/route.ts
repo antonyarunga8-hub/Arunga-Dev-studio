@@ -1,7 +1,8 @@
 import type { Request, Response, Router } from 'express';
 import { z } from 'zod';
 import { AppError } from './errors.ts';
-import type { Store } from '../store/types.ts';
+import { ClaimLostError } from '../store/types.ts';
+import type { IdempotencyRow, Store } from '../store/types.ts';
 import { sha256, nowIso } from './crypto.ts';
 import type { Logger } from './logger.ts';
 
@@ -18,7 +19,7 @@ export interface RouteDef<B extends z.ZodType, Q extends z.ZodType> {
   permission?: string;
   body?: B;
   query?: Q;
-  /** Accepts an Idempotency-Key header and replays the first response. */
+  /** Accepts an Idempotency-Key header and replays the first response. The handler must save it with `replayOf`. */
   idempotent?: boolean;
   /** Top-level response fields (one-time secrets) left out of the stored replay. */
   idempotentOmit?: string[];
@@ -113,30 +114,39 @@ async function runOnce(store: Store, req: Request, res: Response, key: string, r
     if (prior.request_hash !== requestHash || prior.method !== req.method || prior.path !== req.path) {
       throw new AppError(422, 'IDEMPOTENCY_MISMATCH', 'Idempotency-Key was already used with a different request');
     }
-    if (Number(prior.status) === 0) {
-      res.set('Retry-After', '1');
-      throw new AppError(409, 'CONFLICT', 'The first request with this Idempotency-Key is still running; retry shortly');
-    }
+    if (Number(prior.status) === 0) throw stillRunning(res);
     res.set('Idempotent-Replayed', 'true');
     res.status(Number(prior.status)).json(JSON.parse(prior.response_json));
     return;
   }
 
-  // Hold the response back until its replay record is stored.
-  const send = res.json.bind(res);
-  let payload: unknown;
-  res.json = (value: unknown) => { payload = value; return res; };
-  const logFailure = (err: unknown) => (req.app.locals.log as Logger).error('idempotency_write_failed', { requestId: req.ctx.requestId, err: String(err) });
+  res.locals.replay = { claim, omit } satisfies PendingReplay;
   try {
     await handler();
   } catch (err) {
-    res.json = send; // the error handler answers
-    await store.releaseIdempotency(claim).catch(logFailure);
+    // Only an unfinished claim is given back. If the change was saved after all (its
+    // confirmation was lost), so was the answer, and a retry gets that.
+    await store.releaseIdempotency(claim).catch((e) => (req.app.locals.log as Logger).error('idempotency_release_failed', { requestId: req.ctx.requestId, err: String(e) }));
+    if (err instanceof ClaimLostError) throw stillRunning(res);
     throw err;
   }
-  res.json = send;
-  const storable = payload && typeof payload === 'object' ? Object.fromEntries(Object.entries(payload).filter(([k]) => !omit.includes(k))) : payload;
-  // The work is done, so a failure here must not turn the answer into an error.
-  await store.finishIdempotency(claim, res.statusCode, JSON.stringify(storable)).catch(logFailure);
-  send(payload);
+}
+
+interface PendingReplay { claim: IdempotencyRow; omit: string[] }
+
+const stillRunning = (res: Response) => {
+  res.set('Retry-After', '1');
+  return new AppError(409, 'CONFLICT', 'Another request with this Idempotency-Key is still running; retry shortly');
+};
+
+/**
+ * The answer to store for retries, or undefined without an Idempotency-Key. Every
+ * `idempotent` route must pass it in the `replay` effect of its change, so that the
+ * change and the answer are saved together or not at all.
+ */
+export function replayOf(res: Response, status: number, payload: Record<string, unknown>): IdempotencyRow | undefined {
+  const pending = res.locals.replay as PendingReplay | undefined;
+  if (!pending) return undefined;
+  const storable = Object.fromEntries(Object.entries(payload).filter(([k]) => !pending.omit.includes(k)));
+  return { ...pending.claim, status, response_json: JSON.stringify(storable) };
 }

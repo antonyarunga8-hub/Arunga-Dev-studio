@@ -36,7 +36,7 @@ Data model for all rows below: migration 1 (`services/api/src/db/migrations.ts`)
 | R-105 | Origin allow-list | — | `originGuard` | — | VERIFIED | T:auth.test.ts | — |
 | R-106 | Rate limiting | — | `rateLimiter` (in-memory) | — | VERIFIED (single instance) | T:auth.test.ts | Multi-instance needs Redis/Valkey (approval) |
 | R-107 | Bearer tokens for native clients | — | `client: mobile|desktop` on login | session | VERIFIED | T:auth.test.ts | Mobile/desktop apps NOT_STARTED |
-| R-108 | Password change revokes other sessions | Settings | `POST /auth/password` | session | VERIFIED | T:auth.test.ts | Account recovery (reset by email) BLOCKED: email provider |
+| R-108 | Password change revokes other sessions | Settings | `POST /auth/password` | session | VERIFIED | T:auth.test.ts, T:stabilisation.test.ts (overlapping sign-ins) | Account recovery (reset by email) BLOCKED: email provider |
 | R-109 | Passkeys/WebAuthn, MFA, OAuth | — | — | — | NOT_STARTED | — | Phase 1b; OAuth needs provider apps (approval) |
 | R-110 | User profile + settings (sound/haptics off by default, quiet hours, reduced motion) | `pages/Account.tsx` | `GET/PATCH /users/me` | session | VERIFIED | T:auth.test.ts, B1 | Quiet-hours enforcement on push delivery: Phase 8 |
 | R-111 | Organizations CRUD (create, read, rename w/ optimistic concurrency) | Workspace | `/organizations` | org.read / org.update | VERIFIED | T:tenancy, B1 | Org deletion/archival: NOT_STARTED |
