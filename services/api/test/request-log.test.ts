@@ -4,16 +4,11 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import request from 'supertest';
 import type { Store } from '../src/store/types.ts';
-import { makeApp, makeStore } from './helpers.ts';
+import { logWritesSettled, makeApp, makeStore } from './helpers.ts';
 
-/** Entries are saved just after the response: waits until none has arrived for a while. */
 async function logged(store: Store) {
-  for (let n = -1; ;) {
-    const rows = await store.debugFind('request_log');
-    if (rows.length === n) return rows;
-    n = rows.length;
-    await new Promise((r) => setTimeout(r, store.driver === 'mongodb' ? 1500 : 30));
-  }
+  await logWritesSettled();
+  return store.debugFind('request_log');
 }
 
 test('requests refused by the rate limiter are recorded once per minute, not every time', async () => {

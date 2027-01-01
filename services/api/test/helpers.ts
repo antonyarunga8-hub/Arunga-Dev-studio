@@ -106,6 +106,12 @@ function trackLogWrites(store: Store): Store {
   };
   return store;
 }
+/** Resolves when every request answered so far has its request-log entry saved, however slow the database is. */
+export async function logWritesSettled() {
+  // An entry is started as its response finishes, which can be just after the client has it.
+  await new Promise((r) => setTimeout(r, 50));
+  await Promise.all(logWrites);
+}
 
 after(async () => {
   if (mongo) await (await mongo).stop();
@@ -128,7 +134,7 @@ export async function makeStore(): Promise<Store> {
   }
   const store = new SqliteStore(':memory:');
   await store.init();
-  return store;
+  return trackLogWrites(store);
 }
 
 export async function makeApp(overrides: Partial<Config> = {}) {
