@@ -111,7 +111,7 @@ function Shell({ children }: { children: ReactNode }) {
       <a className="skip-link" href="#main">Skip to content</a>
       <header className="topbar">
         <a className="brand" {...linkProps('/')}>
-          <img src="/logo.svg" alt="" width="28" height="28" />
+          <img src="/icon-192.png" alt="" width="28" height="28" />
           <span>Arunga <b>Dev Studio</b></span>
         </a>
         <nav aria-label="Account" className="topnav">
