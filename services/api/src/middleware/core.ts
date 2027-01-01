@@ -36,11 +36,13 @@ export function parseCookies(header: string | undefined): Record<string, string>
   return out;
 }
 
+const isApi = (req: Request) => /^\/api(\/|$)/i.test(req.path);
+
 /** Resolves the session from the HttpOnly cookie or a bearer token. Never throws for missing auth. */
 export function loadSession({ store }: Services) {
   return async (req: Request, _res: Response, next: NextFunction) => {
-    // Health checks must answer even when the database does not.
-    if (req.path.startsWith('/api/v1/health/')) return next();
+    // The web app and health checks must be served even when the database is unreachable.
+    if (!isApi(req) || req.path.startsWith('/api/v1/health/')) return next();
     try {
     const auth = req.get('authorization');
     let token: string | undefined;
@@ -118,29 +120,49 @@ const LOGGED_IP_LENGTH = 64;
  * Persists metadata of API requests for admin troubleshooting. Bodies are never stored.
  * Anyone can send requests, so what is saved is bounded: short fields, one entry per
  * minute for a rate-limited client, and a maximum per minute for all clients together.
- * The console log still has every request.
+ * So that nobody can keep the others out of the log, one client (an account, or an
+ * address without one) gets a tenth of that maximum, and requests without an account
+ * get half of it, except those that failed on the server. The console log still has every request.
  */
 export function requestLog({ store, log, config }: Services) {
+  const max = config.requestLogPerMinute;
+  const maxPerClient = Math.max(1, Math.floor(max / 10));
+  const maxAnonymous = Math.ceil(max / 2);
   let saved = 0;
+  let savedAnonymous = 0;
+  let reported = false;
   let resetAt = 0;
-  const withinLimit = () => {
+  const savedByClient = new Map<string, number>(); // no larger than `max`: only saved entries count
+  const withinLimit = (req: Request, status: number) => {
     const now = Date.now();
     if (resetAt <= now) {
       saved = 0;
+      savedAnonymous = 0;
+      reported = false;
+      savedByClient.clear();
       resetAt = now + 60_000;
     }
+    const userId = req.ctx.user?.id;
+    const client = userId ? `user:${userId}` : `ip:${req.ctx.ip}`;
+    const byClient = savedByClient.get(client) ?? 0;
+    if (saved >= max || byClient >= maxPerClient || (!userId && status < 500 && savedAnonymous >= maxAnonymous)) {
+      if (!reported) log.error('request_log_limited', { perMinute: max, perClient: maxPerClient });
+      reported = true;
+      return false;
+    }
     saved++;
-    if (saved === config.requestLogPerMinute + 1) log.error('request_log_limited', { perMinute: config.requestLogPerMinute });
-    return saved <= config.requestLogPerMinute;
+    if (!userId) savedAnonymous++;
+    savedByClient.set(client, byClient + 1);
+    return true;
   };
   return (req: Request, res: Response, next: NextFunction) => {
     const start = process.hrtime.bigint();
-    const isApi = /^\/api(\/|$)/i.test(req.path);
+    const api = isApi(req);
     res.on('finish', () => {
       const durationMs = Number(process.hrtime.bigint() - start) / 1e6;
       const routePath = (res.locals.route as string | undefined) ?? '(unmatched)';
       const errorCode = (res.locals.errorCode as string | undefined) ?? null;
-      if (isApi && !res.locals.skipRequestLog && withinLimit()) store.insertRequestLog({
+      if (api && !res.locals.skipRequestLog && withinLimit(req, res.statusCode)) store.insertRequestLog({
         request_id: req.ctx.requestId, occurred_at: nowIso(), method: req.method, route: routePath, path: req.path.slice(0, LOGGED_PATH_LENGTH),
         status: res.statusCode, duration_ms: Math.round(durationMs * 100) / 100,
         user_id: req.ctx.user?.id ?? null, error_code: errorCode, ip: req.ctx.ip.slice(0, LOGGED_IP_LENGTH),

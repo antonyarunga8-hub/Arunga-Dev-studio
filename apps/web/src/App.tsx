@@ -1,9 +1,9 @@
 import { createContext, useContext, useEffect, useState } from 'react';
 import type { ReactNode } from 'react';
-import { api, ApiError, setCsrf, setSessionLostHandler } from './api.ts';
+import { api, ApiError, setCsrf, setSessionLostHandler, signOut } from './api.ts';
 import type { Org, User } from './api.ts';
 import { linkProps, match, navigate, useLocation } from './router.ts';
-import { Loading } from './ui.tsx';
+import { ErrorBox, Loading, useAction } from './ui.tsx';
 import { AuthPage } from './pages/Auth.tsx';
 import { Dashboard, OrgMembersPage, OrgAuditPage, ProjectPage, AcceptInvitePage } from './pages/Workspace.tsx';
 import { SettingsPage, NotificationsPage } from './pages/Account.tsx';
@@ -69,7 +69,7 @@ export function App() {
     refresh,
     setUser: (u) => setState((s) => ({ ...s, user: u })),
     signOut: async () => {
-      await api('POST', '/auth/logout').catch(() => undefined);
+      await signOut();
       setCsrf(null);
       navigate('/');
       setState({ status: 'anon' });
@@ -100,6 +100,8 @@ function Shell({ children }: { children: ReactNode }) {
   const { user, orgs, signOut } = useSession();
   const loc = useLocation();
   const [unread, setUnread] = useState(0);
+  const leaving = useAction();
+  const leave = () => void leaving.run(signOut);
   useEffect(() => {
     api<{ unreadCount: number }>('GET', '/notifications?limit=1').then((r) => setUnread(r.unreadCount), () => undefined);
   }, [loc.path]);
@@ -118,7 +120,7 @@ function Shell({ children }: { children: ReactNode }) {
           </a>
           <a {...linkProps('/settings')} aria-current={active('/settings')}>Settings</a>
           {user.platformRole && <a {...linkProps('/admin')} aria-current={active('/admin')}>Admin</a>}
-          <button className="btn btn-ghost" onClick={() => void signOut()}>Sign out</button>
+          <button className="btn btn-ghost" onClick={leave} disabled={leaving.pending}>Sign out</button>
         </nav>
       </header>
       <aside className="sidebar" aria-label="Organizations">
@@ -137,7 +139,10 @@ function Shell({ children }: { children: ReactNode }) {
         <a className="btn btn-ghost full" {...linkProps('/')}>+ New organization</a>
         <div className="sidebar-foot muted small">Signed in as {user.displayName}</div>
       </aside>
-      <main id="main" className="main" tabIndex={-1}>{children}</main>
+      <main id="main" className="main" tabIndex={-1}>
+        {leaving.error && <><p role="alert"><strong>You are still signed in.</strong> Signing out failed; try again before you leave this computer.</p><ErrorBox error={leaving.error} onRetry={leave} /></>}
+        {children}
+      </main>
     </div>
   );
 }

@@ -48,6 +48,15 @@ export async function api<T = unknown>(method: string, path: string, body?: unkn
   return json as T;
 }
 
+/** Ends the session. Fails if it may still be active: nobody must believe they are signed out when they are not. */
+export async function signOut(): Promise<void> {
+  try {
+    await api('POST', '/auth/logout');
+  } catch (e) {
+    if (!(e instanceof ApiError && e.status === 401)) throw e; // 401: it had already ended
+  }
+}
+
 /** Keys of creations that have not succeeded yet, by what they create. */
 const unfinished = new Map<string, string>();
 

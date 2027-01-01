@@ -7,6 +7,7 @@
 | Unit | `node:test` | `packages/permissions/test/` | Role→permission mapping invariants (edit ≠ deploy, no role → no access) |
 | API integration | `node:test` + Supertest, real in-memory SQLite, real middleware | `services/api/test/` | Auth/sessions/CSRF/origin/rate limit; tenant isolation; RBAC; projects; invitations; idempotency; audit; admin tracing; OpenAPI; security headers |
 | Stabilisation | as above, plus a child process for the crash test | `stabilisation.test.ts` | One test per server defect found in the Phase 1B audit: overlapping requests, outages, retention, support access, account suspension |
+| Review findings | `node:test` | `review.test.ts` | One test per server defect found in the pull request review, for both databases |
 | Migration | `node:test` | `migration-safety.test.ts`, `migration.test.ts` | Dry run, refusal, resume, batches, source checks, command-line confirmation; the full copy needs MongoDB |
 | Web client logic | `node:test` | `apps/web/test/` | Address matching, lost-session detection |
 | Contract | OpenAPI generated from route registry | `admin.test.ts` | Implemented routes carry auth/permission/audit metadata; unimplemented domains absent |

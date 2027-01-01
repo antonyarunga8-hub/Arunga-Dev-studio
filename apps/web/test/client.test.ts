@@ -1,7 +1,7 @@
 // Logic of the web client that needs no browser.
 import { afterEach, test } from 'node:test';
 import assert from 'node:assert/strict';
-import { api, create, setSessionLostHandler } from '../src/api.ts';
+import { api, create, setSessionLostHandler, signOut } from '../src/api.ts';
 import { match } from '../src/router.ts';
 
 test('router matches parameters, and malformed addresses match no page instead of failing', () => {
@@ -47,4 +47,19 @@ test('creating again after a failure reuses the Idempotency-Key; a new or change
   assert.notEqual(keys[2], keys[0], 'other input');
   assert.equal(keys[3], keys[0], 'after a server error');
   assert.notEqual(keys[4], keys[0], 'a second creation on purpose');
+});
+
+test('signing out succeeds only when the session has ended', async () => {
+  let answer: () => Response = () => new Response(null, { status: 204 });
+  globalThis.fetch = async () => answer();
+  const error = (status: number) => () => new Response(JSON.stringify({ error: { code: 'X', message: 'x' } }), { status });
+  await signOut();
+  answer = error(401); // it had already ended, for example when the first answer was lost
+  await signOut();
+  for (const status of [403, 429, 500, 503]) {
+    answer = error(status);
+    await assert.rejects(signOut(), { status });
+  }
+  answer = () => { throw new TypeError('connection lost'); };
+  await assert.rejects(signOut(), { code: 'NETWORK' });
 });

@@ -120,7 +120,7 @@ test('resume refuses a target holding anything that is not an exact copy of the 
   const { target, real, writes } = await makeTarget(dropDuring('audit_events'));
   await assert.rejects(migrateSqliteToMongo(file, target), /connection lost/);
   const owner = (await real.getUserByEmail('owner@arunga.test'))!;
-  await real.updateUserProfile(owner.id, 'Changed after the copy', owner.settings_json, owner.updated_at);
+  await real.updateUserProfile(owner.id, { displayName: 'Changed after the copy' }, owner.updated_at);
   const before = await total(real);
   writes.length = 0;
   await assert.rejects(migrateSqliteToMongo(file, target, { resume: true }), /"users".*does not match/s);

@@ -99,6 +99,18 @@ export function route<B extends z.ZodType = z.ZodUnknown, Q extends z.ZodType = 
 const ABANDONED_AFTER_MS = 5 * 60_000;
 
 /**
+ * Claims of finished requests that could not be given back because the database was
+ * unreachable. The next request with the key gives it back first; otherwise it would
+ * be told for five minutes that the first one is still running.
+ */
+const unreleased = new Map<string, IdempotencyRow>();
+function rememberUnreleased(id: string, claim: IdempotencyRow) {
+  const abandoned = new Date(Date.now() - ABANDONED_AFTER_MS).toISOString();
+  for (const [k, c] of unreleased) if (c.created_at < abandoned) unreleased.delete(k); // can be taken over anyway
+  unreleased.set(id, claim);
+}
+
+/**
  * Runs a handler at most once per Idempotency-Key. The key is claimed before the
  * work starts, so an overlapping retry cannot repeat it, and is given back if the
  * request is refused.
@@ -109,6 +121,12 @@ async function runOnce(store: Store, req: Request, res: Response, key: string, r
     user_id: req.ctx.user!.id, idem_key: key, method: req.method, path: req.path, request_hash: requestHash,
     status: 0, response_json: '', created_at: nowIso(),
   };
+  const id = `${claim.user_id} ${key}`;
+  const left = unreleased.get(id);
+  if (left) {
+    await store.releaseIdempotency(left); // does nothing if its change was saved after all
+    if (unreleased.get(id) === left) unreleased.delete(id);
+  }
   const prior = await store.reserveIdempotency(claim, new Date(Date.now() - ABANDONED_AFTER_MS).toISOString());
   if (prior) {
     if (prior.request_hash !== requestHash || prior.method !== req.method || prior.path !== req.path) {
@@ -126,7 +144,10 @@ async function runOnce(store: Store, req: Request, res: Response, key: string, r
   } catch (err) {
     // Only an unfinished claim is given back. If the change was saved after all (its
     // confirmation was lost), so was the answer, and a retry gets that.
-    await store.releaseIdempotency(claim).catch((e) => (req.app.locals.log as Logger).error('idempotency_release_failed', { requestId: req.ctx.requestId, err: String(e) }));
+    await store.releaseIdempotency(claim).catch((e) => {
+      rememberUnreleased(id, claim);
+      (req.app.locals.log as Logger).error('idempotency_release_failed', { requestId: req.ctx.requestId, err: String(e) });
+    });
     if (err instanceof ClaimLostError) throw stillRunning(res);
     throw err;
   }

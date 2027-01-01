@@ -75,6 +75,22 @@ export function loadConfig(overrides: Partial<Config> = {}): Config {
   return config;
 }
 
+/**
+ * Whether the driver will use TLS, with certificate checks, for this address. Reads
+ * the options as the driver does: names in any case, percent-encoded or repeated.
+ */
+function usesVerifiedTls(uri: string): boolean {
+  let tls = uri.startsWith('mongodb+srv://');
+  for (const option of uri.replace(/[\t\r\n]/g, '').split(/[?&]/).slice(1)) {
+    const [name, value] = [...new URLSearchParams(option)][0] ?? [];
+    if (/^(tls|ssl)$/i.test(name ?? '')) {
+      if (value !== 'true') return false;
+      tls = true;
+    } else if (/^tls(Insecure|AllowInvalidCertificates|AllowInvalidHostnames)$/i.test(name ?? '') && value !== 'false') return false;
+  }
+  return tls;
+}
+
 /** Refuse to start in production with development defaults. */
 export function assertProductionSafe(c: Config): void {
   const problems: string[] = [];
@@ -83,7 +99,7 @@ export function assertProductionSafe(c: Config): void {
     if (c.databasePath === ':memory:') problems.push('DATABASE_PATH cannot be :memory: in production');
   } else {
     if (!c.mongodbUri) problems.push('MONGODB_URI must be set');
-    else if (!/^mongodb\+srv:\/\//.test(c.mongodbUri) && !/[?&](tls|ssl)=true/.test(c.mongodbUri)) problems.push('MONGODB_URI must use TLS (mongodb+srv:// or tls=true)');
+    else if (!usesVerifiedTls(c.mongodbUri)) problems.push('MONGODB_URI must use TLS (mongodb+srv:// or tls=true), without options that turn it or its certificate checks off');
     if (!/^[A-Za-z0-9_-]{1,63}$/.test(c.mongodbDbName)) problems.push('MONGODB_DB_NAME is invalid');
   }
   if (c.allowedOrigins.length === 0) problems.push('ALLOWED_ORIGINS must list the public site origin');

@@ -11,7 +11,7 @@ import { MongoClient, MongoServerError } from 'mongodb';
 import type { ClientSession, Collection, Db, Document, Filter, IndexDescription } from 'mongodb';
 import { CallerChangedError, ClaimLostError, DuplicateKeyError, KEYS, REQUEST_LOG_MAX_ROWS, TABLES, retentionCutoff } from './types.ts';
 import type {
-  AuditFilter, AuditRow, Caller, Effects, IdempotencyRow, InvitationRow, MembershipChange, MemberView, NotificationRow, OrgRemoval, OrgRow, ProjectRow,
+  AuditFilter, AuditRow, Caller, Effects, IdempotencyRow, InvitationRow, MembershipChange, MemberView, NotificationRow, OrgRemoval, OrgRow, ProfileChanges, ProjectRow,
   RequestLogFilter, RequestLogRow, Row, SessionRow, Store, TableName, UserRow,
 } from './types.ts';
 
@@ -287,6 +287,11 @@ export class MongoStore implements Store {
   private async lock(session: ClientSession, table: 'organizations' | 'projects', id: string) {
     await this.c(table).updateOne({ _id: id }, { $inc: { _lock: 1 } }, { session });
   }
+  /** Whether someone else is an owner too, and can sign in: a suspended owner does not count. */
+  private async hasOtherOwner(session: ClientSession, table: 'org_members' | 'project_members', key: 'org_id' | 'project_id', scopeId: string, userId: string) {
+    const others = await this.c(table).find({ [key]: scopeId, role: 'owner', user_id: { $ne: userId } }, { session, projection: { user_id: 1 } }).toArray();
+    return !!(await this.c('users').findOne({ _id: { $in: others.map((m) => m.user_id) }, status: 'active' }, { session, projection: { _id: 1 } }));
+  }
   private async findOne<T>(table: TableName, filter: Filter<Doc>): Promise<T | null> {
     return toRow<T>(await this.c(table).findOne(filter), COLLECTIONS[table].hasId);
   }
@@ -318,7 +323,7 @@ export class MongoStore implements Store {
       const member: Filter<Doc> = { [scope.key]: scopeId, user_id: userId };
       const current = await this.c(scope.table).findOne(member, { session });
       if (current?.role !== expectedRole) return 'stale';
-      if (losesOwner && (await this.c(scope.table).countDocuments({ [scope.key]: scopeId, role: 'owner' }, { session })) <= 1) return 'last_owner';
+      if (losesOwner && !(await this.hasOtherOwner(session, scope.table, scope.key, scopeId, userId))) return 'last_owner';
       await apply(member, session);
       return 'ok';
     }, fx, (r) => r === 'ok');
@@ -328,9 +333,16 @@ export class MongoStore implements Store {
   getUserById(id: string) { return this.findOne<UserRow>('users', { _id: id }); }
   getUserByEmail(email: string) { return this.findOne<UserRow>('users', { email: email.toLowerCase() }); }
   insertUser(u: UserRow, fx?: Effects) { return this.change((session) => this.ins('users', { ...u, email: u.email.toLowerCase() }, session), fx); }
-  updateUserProfile(id: string, displayName: string, settingsJson: string, now: string, fx?: Effects) {
+  updateUserProfile(id: string, changes: ProfileChanges, now: string, fx?: Effects) {
     return this.change(async (session) => {
-      await this.c('users').updateOne({ _id: id }, { $set: { display_name: displayName, settings_json: settingsJson, updated_at: now } }, { session });
+      // An overlapping update writes the same document, so one conflicts, retries and reads the other's result.
+      const user = await this.c('users').findOne({ _id: id }, { session, projection: { settings_json: 1 } });
+      if (!user) return;
+      await this.c('users').updateOne({ _id: id }, { $set: {
+        ...(changes.displayName !== undefined ? { display_name: changes.displayName } : {}),
+        ...(changes.settings ? { settings_json: JSON.stringify({ ...JSON.parse(user.settings_json), ...changes.settings }) } : {}),
+        updated_at: now,
+      } }, { session });
     }, fx);
   }
   changePassword(userId: string, verifiedHash: string, hash: string, keepSessionId: string | null, now: string, fx?: Effects) {
@@ -425,9 +437,17 @@ export class MongoStore implements Store {
       .sort((a, b) => (a.display_name < b.display_name ? -1 : a.display_name > b.display_name ? 1 : 0));
   }
   listOrgMembers(orgId: string) { return this.members('org_members', { org_id: orgId }); }
-  setOrgMemberRole(orgId: string, userId: string, expectedRole: string, role: string, fx?: Effects) {
-    return this.changeMembership({ parent: 'organizations', table: 'org_members', key: 'org_id' }, orgId, userId, expectedRole, role,
-      (member, session) => this.c('org_members').updateOne(member, { $set: { role } }, { session }), fx);
+  setOrgMemberRole(orgId: string, userId: string, expectedRole: string, role: string, fx?: Effects, revokeSent?: 'all' | 'admin') {
+    return this.changeMembership({ parent: 'organizations', table: 'org_members', key: 'org_id' }, orgId, userId, expectedRole, role, async (member, session) => {
+      // An invitation being sent at the same time writes to this membership too (checkCaller), so one of the two conflicts and retries.
+      await this.c('org_members').updateOne(member, { $set: { role } }, { session });
+      if (!revokeSent) return;
+      await this.c('invitations').updateMany(
+        { org_id: orgId, invited_by: userId, status: 'pending', ...(revokeSent === 'admin' ? { org_role: 'admin' } : {}) },
+        { $set: { status: 'revoked' } },
+        { session },
+      );
+    }, fx);
   }
   removeOrgMember(orgId: string, userId: string, expectedRole: string, opts: { now: string; transferTo?: string; by?: Caller }, fx?: (removal: OrgRemoval) => Effects) {
     const refused = (result: OrgRemoval['result'], projects: OrgRemoval['projects'] = []): OrgRemoval => ({ result, projects, revokedInvitations: 0 });
@@ -437,7 +457,7 @@ export class MongoStore implements Store {
       await this.lock(session, 'organizations', orgId);
       const member = await this.c('org_members').findOne({ org_id: orgId, user_id: userId }, { session });
       if (member?.role !== expectedRole) return refused('stale');
-      if (expectedRole === 'owner' && (await this.c('org_members').countDocuments({ org_id: orgId, role: 'owner' }, { session })) <= 1) return refused('last_owner');
+      if (expectedRole === 'owner' && !(await this.hasOtherOwner(session, 'org_members', 'org_id', orgId, userId))) return refused('last_owner');
 
       const mine = await this.c('project_members').find({ user_id: userId }, { session }).toArray();
       const inOrg = await this.c('projects').find({ org_id: orgId, _id: { $in: mine.map((m) => m.project_id) } }, { session, projection: { name: 1 } }).sort({ _id: 1 }).toArray();
@@ -446,8 +466,7 @@ export class MongoStore implements Store {
         if (mine.find((m) => m.project_id === p._id)!.role !== 'owner') continue;
         // As in changeMembership: two owners of one project leaving at once must conflict.
         await this.lock(session, 'projects', p._id);
-        const owners = await this.c('project_members').countDocuments({ project_id: p._id, role: 'owner' }, { session });
-        if (owners <= 1) projects.push({ id: p._id, name: p.name });
+        if (!(await this.hasOtherOwner(session, 'project_members', 'project_id', p._id, userId))) projects.push({ id: p._id, name: p.name });
       }
       if (projects.length) {
         if (!opts.transferTo) return refused('sole_project_owner', projects);

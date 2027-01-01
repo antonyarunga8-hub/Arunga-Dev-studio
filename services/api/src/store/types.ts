@@ -9,6 +9,7 @@ export interface UserRow {
   id: string; email: string; display_name: string; password_hash: string;
   platform_role: string | null; settings_json: string; status: string; created_at: string; updated_at: string;
 }
+export interface ProfileChanges { displayName?: string; settings?: Row }
 export interface SessionRow {
   id: string; user_id: string; token_hash: string; csrf_token: string; user_agent: string | null; ip: string | null;
   created_at: string; last_seen_at: string; expires_at: string; revoked_at: string | null;
@@ -93,7 +94,7 @@ export class CallerChangedError extends Error {
 /**
  * Result of changing or removing a membership. Nothing is written unless 'ok'.
  * - 'stale': the member no longer has the role the caller authorised against.
- * - 'last_owner': the change would leave the organization or project without an owner.
+ * - 'last_owner': the change would leave the organization or project without an owner whose account is active.
  */
 export type MembershipChange = 'ok' | 'stale' | 'last_owner';
 
@@ -122,7 +123,8 @@ export interface Store {
   getUserById(id: string): Promise<UserRow | null>;
   getUserByEmail(email: string): Promise<UserRow | null>;
   insertUser(u: UserRow, fx?: Effects): Promise<void>;
-  updateUserProfile(id: string, displayName: string, settingsJson: string, now: string, fx?: Effects): Promise<void>;
+  /** Changes only the given fields, and only the given settings, so that overlapping updates are all kept. */
+  updateUserProfile(id: string, changes: ProfileChanges, now: string, fx?: Effects): Promise<void>;
   /**
    * Sets the hash and revokes every other active session of the user, atomically. Returns false, changing
    * nothing, if the account is not active or its hash is no longer `verifiedHash`.
@@ -152,8 +154,11 @@ export interface Store {
   updateOrgName(id: string, name: string, expectedVersion: number, now: string, fx?: Effects): Promise<boolean>;
   getOrgRole(orgId: string, userId: string): Promise<string | null>;
   listOrgMembers(orgId: string): Promise<MemberView[]>;
-  /** Checks the expected role and the last-owner rule atomically with the change. */
-  setOrgMemberRole(orgId: string, userId: string, expectedRole: string, role: string, fx?: Effects): Promise<MembershipChange>;
+  /**
+   * Checks the expected role and the last-owner rule atomically with the change. `revokeSent` also revokes
+   * the member's pending invitations in that org that the new role may not send: all, or those for admins.
+   */
+  setOrgMemberRole(orgId: string, userId: string, expectedRole: string, role: string, fx?: Effects, revokeSent?: 'all' | 'admin'): Promise<MembershipChange>;
   /**
    * As setOrgMemberRole. In the same transaction it removes every project membership in that org and
    * revokes the pending invitations addressed to or sent by the member. If the member is the only owner

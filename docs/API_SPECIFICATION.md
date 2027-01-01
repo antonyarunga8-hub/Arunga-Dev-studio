@@ -43,6 +43,8 @@
 | POST | /admin/users/lookup | session | platform_admin | admin.user.read |
 | POST | /admin/users/:userId/suspend, /reinstate | session | platform_admin; needs a `reason`; not for your own account or accounts with a platform role | admin.user.suspend/reinstate |
 
+**Changing a member's organization role** also revokes the pending invitations they sent that the new role may not send: all of them for a role that cannot invite, and those for admins when an owner becomes an admin.
+
 **Removing an organization member** also removes their project memberships in the organization, and revokes pending invitations they sent or that were sent to them. If they are the only owner of a project, the answer is 409 with `details: { reason: "sole_project_owner", projects: [{ id, name }] }`. An organization owner can repeat the request with `?transferProjects=true` to become the owner of those projects.
 
 Long-running operations (builds, AI runs, deployments) will return job IDs with real status endpoints when those subsystems exist; none exist yet.

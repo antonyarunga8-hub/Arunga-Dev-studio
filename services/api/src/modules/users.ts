@@ -6,7 +6,7 @@ import { newId, nowIso } from '../lib/crypto.ts';
 import { notFound } from '../lib/errors.ts';
 import { route } from '../lib/route.ts';
 import { auditRow } from './audit.ts';
-import { DEFAULT_SETTINGS, publicUser } from './auth.ts';
+import { publicUser } from './auth.ts';
 
 const HHMM = /^([01]\d|2[0-3]):[0-5]\d$/;
 
@@ -55,13 +55,11 @@ export function usersRouter(s: Services): Router {
         .optional(),
     }).strict(),
     handler: async (req, res, { body }) => {
-      const user = (await s.store.getUserById(req.ctx.user!.id))!;
-      const current = { ...DEFAULT_SETTINGS, ...JSON.parse(String(user.settings_json)) };
-      const next = { ...current, ...(body.settings ?? {}) };
-      await s.store.updateUserProfile(user.id, body.displayName ?? user.display_name, JSON.stringify(next), nowIso(), {
-        audit: [auditRow(req, { action: 'user.update', targetType: 'user', targetId: user.id, metadata: { fields: Object.keys(body) } })],
+      const id = req.ctx.user!.id;
+      await s.store.updateUserProfile(id, body, nowIso(), {
+        audit: [auditRow(req, { action: 'user.update', targetType: 'user', targetId: id, metadata: { fields: Object.keys(body) } })],
       });
-      res.json({ user: publicUser((await s.store.getUserById(user.id))!) });
+      res.json({ user: publicUser((await s.store.getUserById(id))!) });
     },
   });
 

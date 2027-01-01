@@ -5,7 +5,7 @@ import { all, one, openDatabase, run, tx } from '../db/database.ts';
 import type { Db } from '../db/database.ts';
 import { CallerChangedError, ClaimLostError, DuplicateKeyError, KEYS, REQUEST_LOG_MAX_ROWS, TABLES, retentionCutoff } from './types.ts';
 import type {
-  AuditFilter, AuditRow, Caller, Effects, IdempotencyRow, InvitationRow, MembershipChange, MemberView, NotificationRow, OrgRemoval, OrgRow, ProjectRow,
+  AuditFilter, AuditRow, Caller, Effects, IdempotencyRow, InvitationRow, MembershipChange, MemberView, NotificationRow, OrgRemoval, OrgRow, ProfileChanges, ProjectRow,
   RequestLogFilter, RequestLogRow, Row, SessionRow, Store, TableName, UserRow,
 } from './types.ts';
 
@@ -68,6 +68,11 @@ export class SqliteStore implements Store {
   private update(sql: string, ...params: unknown[]) { return Number(run(this.db, sql, ...params).changes) > 0; }
   private isOrgMember(orgId: string, userId: string) { return !!one(this.db, 'SELECT 1 FROM org_members WHERE org_id = ? AND user_id = ?', orgId, userId); }
 
+  /** Whether someone else is an owner too, and can sign in: a suspended owner does not count. */
+  private hasOtherOwner(table: 'org_members' | 'project_members', key: 'org_id' | 'project_id', scopeId: string, userId: string) {
+    return !!one(this.db, `SELECT 1 FROM ${table} m JOIN users u ON u.id = m.user_id WHERE m.${key} = ? AND m.role = 'owner' AND m.user_id <> ? AND u.status = 'active'`, scopeId, userId);
+  }
+
   /** Runs `apply` in one transaction with the expected-role and last-owner checks. */
   private changeMembership(
     scope: { table: 'org_members'; key: 'org_id' } | { table: 'project_members'; key: 'project_id' },
@@ -76,10 +81,7 @@ export class SqliteStore implements Store {
     return this.change<MembershipChange>(() => {
       const current = one<{ role: string }>(this.db, `SELECT role FROM ${scope.table} WHERE ${scope.key} = ? AND user_id = ?`, scopeId, userId);
       if (current?.role !== expectedRole) return 'stale';
-      if (expectedRole === 'owner' && nextRole !== 'owner') {
-        const owners = Number(one<{ c: number }>(this.db, `SELECT COUNT(*) AS c FROM ${scope.table} WHERE ${scope.key} = ? AND role = 'owner'`, scopeId)!.c);
-        if (owners <= 1) return 'last_owner';
-      }
+      if (expectedRole === 'owner' && nextRole !== 'owner' && !this.hasOtherOwner(scope.table, scope.key, scopeId, userId)) return 'last_owner';
       apply();
       return 'ok';
     }, fx, (r) => r === 'ok');
@@ -89,8 +91,13 @@ export class SqliteStore implements Store {
   getUserById(id: string) { return wrap(() => one<UserRow>(this.db, 'SELECT * FROM users WHERE id = ?', id) ?? null); }
   getUserByEmail(email: string) { return wrap(() => one<UserRow>(this.db, 'SELECT * FROM users WHERE email = ?', email) ?? null); }
   insertUser(u: UserRow, fx?: Effects) { return this.change(() => insert(this.db, 'users', { ...u }), fx); }
-  updateUserProfile(id: string, displayName: string, settingsJson: string, now: string, fx?: Effects) {
-    return this.change(() => { run(this.db, 'UPDATE users SET display_name = ?, settings_json = ?, updated_at = ? WHERE id = ?', displayName, settingsJson, now, id); }, fx);
+  updateUserProfile(id: string, changes: ProfileChanges, now: string, fx?: Effects) {
+    return this.change(() => {
+      const user = one<UserRow>(this.db, 'SELECT * FROM users WHERE id = ?', id);
+      if (!user) return;
+      const settings = changes.settings ? JSON.stringify({ ...JSON.parse(user.settings_json), ...changes.settings }) : user.settings_json;
+      run(this.db, 'UPDATE users SET display_name = ?, settings_json = ?, updated_at = ? WHERE id = ?', changes.displayName ?? user.display_name, settings, now, id);
+    }, fx);
   }
   changePassword(userId: string, verifiedHash: string, hash: string, keepSessionId: string | null, now: string, fx?: Effects) {
     return this.change(() => {
@@ -166,9 +173,10 @@ export class SqliteStore implements Store {
   listOrgMembers(orgId: string) {
     return wrap(() => all<MemberView>(this.db, 'SELECT u.id AS user_id, u.email, u.display_name, m.role, m.created_at FROM org_members m JOIN users u ON u.id = m.user_id WHERE m.org_id = ? ORDER BY u.display_name', orgId));
   }
-  setOrgMemberRole(orgId: string, userId: string, expectedRole: string, role: string, fx?: Effects) {
+  setOrgMemberRole(orgId: string, userId: string, expectedRole: string, role: string, fx?: Effects, revokeSent?: 'all' | 'admin') {
     return this.changeMembership({ table: 'org_members', key: 'org_id' }, orgId, userId, expectedRole, role, () => {
       run(this.db, 'UPDATE org_members SET role = ? WHERE org_id = ? AND user_id = ?', role, orgId, userId);
+      if (revokeSent) run(this.db, `UPDATE invitations SET status = 'revoked' WHERE org_id = ? AND invited_by = ? AND status = 'pending' ${revokeSent === 'admin' ? "AND org_role = 'admin'" : ''}`, orgId, userId);
     }, fx);
   }
   removeOrgMember(orgId: string, userId: string, expectedRole: string, opts: { now: string; transferTo?: string; by?: Caller }, fx?: (removal: OrgRemoval) => Effects) {
@@ -177,13 +185,13 @@ export class SqliteStore implements Store {
       this.checkCaller(opts.by);
       const roleOf = (id: string) => one<{ role: string }>(this.db, 'SELECT role FROM org_members WHERE org_id = ? AND user_id = ?', orgId, id)?.role;
       if (roleOf(userId) !== expectedRole) return refused('stale');
-      if (expectedRole === 'owner' && Number(one<{ c: number }>(this.db, "SELECT COUNT(*) AS c FROM org_members WHERE org_id = ? AND role = 'owner'", orgId)!.c) <= 1) return refused('last_owner');
+      if (expectedRole === 'owner' && !this.hasOtherOwner('org_members', 'org_id', orgId, userId)) return refused('last_owner');
       const projects = all<{ id: string; name: string }>(
         this.db,
         `SELECT p.id, p.name FROM projects p JOIN project_members m ON m.project_id = p.id AND m.user_id = ? AND m.role = 'owner'
-         WHERE p.org_id = ? AND NOT EXISTS (SELECT 1 FROM project_members o WHERE o.project_id = p.id AND o.role = 'owner' AND o.user_id <> m.user_id) ORDER BY p.id`,
+         WHERE p.org_id = ? ORDER BY p.id`,
         userId, orgId,
-      ).map((p) => ({ ...p }));
+      ).filter((p) => !this.hasOtherOwner('project_members', 'project_id', p.id, userId)).map((p) => ({ ...p }));
       if (projects.length) {
         if (!opts.transferTo) return refused('sole_project_owner', projects);
         if (roleOf(opts.transferTo) !== 'owner') return refused('stale');

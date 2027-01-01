@@ -1,6 +1,6 @@
 import { Router } from 'express';
 import { z } from 'zod';
-import { ORG_ROLES, PROJECT_ROLES } from '@arunga/permissions';
+import { ORG_ROLES, PROJECT_ROLES, orgPermissions } from '@arunga/permissions';
 import { DuplicateKeyError } from '../store/types.ts';
 import type { Services } from '../lib/context.ts';
 import { newId, newToken, nowIso, sha256 } from '../lib/crypto.ts';
@@ -110,7 +110,7 @@ export function organizationsRouter(s: Services): Router {
 
   route(r, P, db, {
     method: 'patch', path: '/organizations/:orgId/members/:userId', tag: 'Organizations', auth: 'session', permission: 'org.member.manage',
-    summary: "Change a member's organization role", audit: ['org.member.role_change'],
+    summary: "Change a member's organization role. Withdraws the pending invitations they sent that the new role may not send", audit: ['org.member.role_change'],
     body: z.object({ role: z.enum(ORG_ROLES) }).strict(),
     handler: async (req, res, { body }) => {
       const a = await requireOrg(db, req, String(req.params.orgId), 'org.member.manage');
@@ -118,11 +118,13 @@ export function organizationsRouter(s: Services): Router {
       const targetRole = await db.getOrgRole(a.org.id, targetId);
       if (!targetRole) throw notFound('Member');
       if ((body.role === 'owner' || targetRole === 'owner') && a.role !== 'owner') throw forbidden('org.owner');
+      // Invitations they sent must not outlive the right to send them (see POST /invitations).
+      const revokeSent = !orgPermissions(body.role).has('org.invite') ? 'all' as const : body.role !== 'owner' ? 'admin' as const : undefined;
       assertMembershipChanged(await db.setOrgMemberRole(a.org.id, targetId, targetRole, body.role, {
         by: a.by,
-        audit: [auditRow(req, { action: 'org.member.role_change', orgId: a.org.id, targetType: 'user', targetId, metadata: { from: targetRole, to: body.role } })],
+        audit: [auditRow(req, { action: 'org.member.role_change', orgId: a.org.id, targetType: 'user', targetId, metadata: { from: targetRole, to: body.role, revokesInvitations: revokeSent } })],
         notify: [notificationRow(targetId, { kind: 'org.role_changed', title: `Your role in ${a.org.name} is now ${body.role}`, orgId: a.org.id })],
-      }), 'An organization');
+      }, revokeSent), 'An organization');
       res.json({ userId: targetId, role: body.role });
     },
   });

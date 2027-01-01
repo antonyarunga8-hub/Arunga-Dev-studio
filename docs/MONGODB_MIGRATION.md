@@ -73,7 +73,7 @@ Every collection is created with a `$jsonSchema` validator (`validationLevel: st
 | Check | Result |
 |---|---|
 | Type-check | clean |
-| API suite on SQLite (`npm test -w @arunga/api`) | 98 passed, 0 failed, 4 skipped (MongoDB-only tests), 2027-01-01, including all Phase 1D fixes |
+| API suite on SQLite (`npm test -w @arunga/api`) | 108 passed, 0 failed, 4 skipped (MongoDB-only tests), 2027-01-01, including the fixes from the pull request review |
 | Phase 1C changes on MongoDB | passed **file by file**, 2026-12-30: all 11 files, 3 of them after a rerun (see below). An uninterrupted full run followed (see below). The 55-test run in the next row is for the code before Phase 1C |
 | API suite on MongoDB (`npm run test:mongodb -w @arunga/api`) | 55 passed, 0 failed, 0 skipped, in one 25.6-minute run on 2026-12-29 (code committed as `e84bd26`). Atlas M0, MongoDB 8.0, database `arunga_dev_studio_test`; the database was empty afterwards |
 | Uninterrupted full run including Phase 1C | 84 passed, 0 failed, 0 skipped, in one 34-minute run on 2026-12-30 (commit `7f7ba77`, driver 6.22.0) |
@@ -81,6 +81,7 @@ Every collection is created with a `$jsonSchema` validator (`validationLevel: st
 | Idempotency and session fixes (after `3760b0e`) | 94 passed, 0 failed, 0 skipped, in one complete 37-minute run on 2026-12-31, during which the test computer slept for 7 seconds. A run the day before was cut off when the test computer slept (83 passed; the other 11 lost their connection) |
 | Invitation, suspension and startup fixes (`db9064f`) | All 98 tests passed on MongoDB, but not in one run. The full run on 2026-12-31 failed: 78 passed and 20 failed on an unstable connection (17 could not connect, 1 timed out, 1 failed right after it, and 1 was a request-log test that waited too briefly). After that test was fixed, all 20 passed on a stable connection, 2027-01-01. The app code was the same in both |
 | Role recheck in every change (after `08a0b3e`) | 102 passed, 0 failed, 0 skipped, in one complete 6-minute run of commit `cadc5bf` on a local MongoDB 7.0.24 replica set with one member, 2027-01-01. On Atlas, 38 related tests passed; the full suite has not been run there since this fix |
+| Pull request review fixes (after `975e7b4`) | 112 of 112 passed in one run on a local MongoDB 7.0.24, 2027-01-01 (4.5 minutes). Not run on Atlas |
 | Migration rules: dry run, refusal, resume (`test/migration-safety.test.ts`) | passed on MongoDB in the same run; also passes with an in-memory SQLite stand-in as the target |
 | Migration test (`test/migration.test.ts`, MongoDB-only) | passed on MongoDB in the same run, using generated test data |
 

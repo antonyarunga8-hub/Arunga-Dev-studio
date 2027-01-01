@@ -18,13 +18,13 @@ User credentials; session tokens; organization/project data and membership; audi
 | 4 | Tampering | CSRF | SameSite=Lax + per-session CSRF token + Origin allow-list | auth.test.ts | — |
 | 5 | Tampering | Lost update | Optimistic concurrency (`version`) on org/project edits | projects.test.ts | — |
 | 6 | Tampering | Duplicate creates on retry | Idempotency-Key with request hash, claimed before the work starts and completed in the same transaction as the change; kept 48 hours | projects/stabilisation tests | The web client reuses the key when the same input is sent again after an error, but not after the page is reloaded |
-| 7 | Repudiation | Actions without trace | Append-only audit for every mutation and every denial, with request ID. A change and its audit entry are saved together or not at all. Administrators' reads of user activity are audited. Kept for 1 year | projects/tenancy/stabilisation tests | Hash-chained audit, off-host copy |
+| 7 | Repudiation | Actions without trace | Append-only audit for every mutation and for denials (at most 30 per user and minute), with request ID. A change and its audit entry are saved together or not at all. Administrators' reads of user activity are audited. Kept for 1 year | projects/tenancy/stabilisation tests | Hash-chained audit, off-host copy |
 | 8 | Info disclosure | Cross-tenant access / enumeration | Resource-level checks; 404 for invisible resources | tenancy.test.ts | Re-run on every new route (test pattern established) |
 | 9 | Info disclosure | Secrets in logs/audit | Key-based redaction in logger and audit metadata; no bodies in request log | auth/admin tests | Pattern-based secret scanning of values |
 | 10 | Info disclosure | Token leakage from DB | Session and invitation tokens stored as SHA-256 hashes; invitation tokens left out of idempotency records | auth/projects/concurrency tests | — |
-| 11 | DoS | Large bodies, request floods | 100 kB JSON limit; general rate limit; the request log is bounded: API requests only, short fields, one entry per minute for a rate-limited client, 600 entries per minute in total, 100,000 rows after each hourly purge | `request-log.test.ts` | Upstream proxy limits in hosting; the limits are per server process; a flood can crowd other requests out of the stored log (the console log still has them) |
+| 11 | DoS | Large bodies, request floods | 100 kB JSON limit; general rate limit; the request log is bounded: API requests only, short fields, one entry per minute for a rate-limited client, 600 entries per minute in total (at most 60 per client and 300 for requests without an account, server errors excepted), 100,000 rows after each hourly purge | `request-log.test.ts` | Upstream proxy limits in hosting; the limits are per server process; a flood from many addresses or accounts can still crowd other requests out of the stored log (the console log still has them) |
 | 12 | Elevation | Privilege escalation via role edits | Only owners grant/revoke owner; last-owner protection, checked atomically with the change; admins cannot invite admins | tenancy/projects/concurrency tests | — |
-| 13 | Elevation | Invitation hijack | Token bound to invited email; single use; expiry; revocable; status rechecked atomically on accept; removing a member revokes the invitations they sent or were sent | projects/concurrency/stabilisation tests | — |
+| 13 | Elevation | Invitation hijack | Token bound to invited email; single use; expiry; revocable; status rechecked atomically on accept; removing a member revokes the invitations they sent or were sent; demoting one revokes those they may no longer send | projects/concurrency/stabilisation tests | — |
 | 14 | Elevation | Code.write → deploy | Permission model separates them | permissions.test.ts | Enforce on deploy routes when built |
 
 ## Mandatory controls for future subsystems (not yet built)
@@ -92,3 +92,21 @@ Found by the Phase 1D review, reproduced, then fixed. Tests: `request-log.test.t
 | Clicking Create again after a lost answer could create a duplicate, because the web client made a new key each time | The key is kept until the creation succeeds |
 
 No Phase 1D finding is still open. New routes that depend on a role must pass `by` from `requireOrg` or `requireProject` in their change, or they reopen this gap.
+
+## Pull request review (2027-01-01)
+
+Reproduced, then fixed. Tests: `review.test.ts`, `request-log.test.ts` and, for sign-out, `apps/web/test/`; the API tests passed on SQLite and on a local MongoDB 7.0.24; not run on Atlas.
+
+| Finding | Fix |
+|---|---|
+| A suspended owner counted as the remaining owner, so the last active owner of an organization or project could leave | Only owners whose account is active count |
+| One client could use up the whole stored request log | See row 11 |
+| Of two profile updates at the same time, one was lost | Only the submitted fields are changed, in the transaction |
+| Signed-in visitors got a JSON error instead of the web app while the database was unreachable | The session is looked up for API requests only |
+| After a database outage, a retry with the same `Idempotency-Key` was refused for up to 5 minutes | The server remembers keys it could not give back, and gives them back before the next request that uses them |
+| Pending invitations stayed valid after their sender was demoted | A role change withdraws those the new role may not send, in the same transaction |
+| Refused requests were audited without a limit, so one member could fill the database | At most 30 refusals are saved per user and minute. The entry that reaches the limit says so (`refusalLimitReached`), and the user's next saved refusal gives the number left out (`omittedBefore`) |
+| The web client showed a failed sign-out as successful | The user stays signed in and is told so, with a retry. Also checked by hand in a browser |
+| The production check accepted a MongoDB address that turned TLS off | Options that turn off TLS or its certificate checks are refused |
+
+Remaining limits: refusals are counted per server process and user, so several accounts together can save more, and the number left out is lost if the server restarts or the user has no further refusal within a day. Released keys are remembered per server process too.

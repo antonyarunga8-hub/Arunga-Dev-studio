@@ -4,7 +4,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import request from 'supertest';
 import type { Store } from '../src/store/types.ts';
-import { logWritesSettled, makeApp, makeStore } from './helpers.ts';
+import { logWritesSettled, makeApp, makeStore, signUp } from './helpers.ts';
 
 async function logged(store: Store) {
   await logWritesSettled();
@@ -30,9 +30,25 @@ test('long addresses are shortened, and requests outside the API are not recorde
 });
 
 test('the number of entries saved per minute is limited for all clients together', async () => {
-  const { app, store } = await makeApp({ requestLogPerMinute: 4 });
-  for (let i = 0; i < 9; i++) assert.equal((await request(app).get('/api/v1/users/me')).status, 401);
-  assert.equal((await logged(store)).length, 4);
+  const { app, store } = await makeApp({ requestLogPerMinute: 20, trustProxy: 1 });
+  const u = await signUp(app);
+  // Anonymous requests get at most half, from however many addresses.
+  for (let i = 0; i < 30; i++) assert.equal((await request(app).get('/api/v1/users/me').set('X-Forwarded-For', `203.0.113.${i}`)).status, 401);
+  assert.equal((await logged(store)).length, 10);
+  await u.agent.get('/api/v1/users/me');
+  assert.equal((await logged(store)).filter((r) => r.user_id === u.id).length, 1);
+});
+
+test('one client cannot keep the requests of others out of the log', async () => {
+  const { app, store } = await makeApp({ rateLimits: { authPerMinute: 1000, generalPerMinute: 600 }, requestLogPerMinute: 100, trustProxy: 1 });
+  const [busy, other] = [await signUp(app), await signUp(app)];
+  for (let i = 0; i < 120; i++) await request(app).get('/api/v1/nothing').set('X-Forwarded-For', '203.0.113.9');
+  for (let i = 0; i < 120; i++) await busy.agent.get('/api/v1/nothing').set('X-Forwarded-For', '203.0.113.10');
+  await other.agent.get('/api/v1/organizations').set('X-Forwarded-For', '198.51.100.7');
+  await request(app).get('/api/v1/users/me').set('X-Forwarded-For', '198.51.100.8');
+  const rows = await logged(store);
+  const from = (ip: string) => rows.filter((r) => r.ip === ip).length;
+  assert.deepEqual(['203.0.113.9', '203.0.113.10', '198.51.100.7', '198.51.100.8'].map(from), [10, 10, 1, 1]);
 });
 
 test('the oldest entries are deleted when the log exceeds its maximum size', async () => {
