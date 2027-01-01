@@ -1,6 +1,5 @@
 import type { Request } from 'express';
-import { run } from '../db/database.ts';
-import type { Db } from '../db/database.ts';
+import type { AuditRow, Store } from '../store/types.ts';
 import { newId, nowIso } from '../lib/crypto.ts';
 import { redact } from '../lib/logger.ts';
 
@@ -15,28 +14,72 @@ export interface AuditInput {
   actorUserId?: string | null;
 }
 
-/** Append-only audit trail. Metadata is redacted before storage. */
-export function audit(db: Db, req: Request, e: AuditInput): void {
-  run(
-    db,
-    `INSERT INTO audit_events (id, occurred_at, actor_user_id, org_id, project_id, action, target_type, target_id, outcome, request_id, ip, metadata_json)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-    newId(),
-    nowIso(),
-    e.actorUserId !== undefined ? e.actorUserId : (req.ctx?.user?.id ?? null),
-    e.orgId ?? null,
-    e.projectId ?? null,
-    e.action,
-    e.targetType ?? null,
-    e.targetId ?? null,
-    e.outcome ?? 'success',
-    req.ctx?.requestId ?? null,
-    req.ctx?.ip ?? null,
-    JSON.stringify(redact(e.metadata ?? {})),
-  );
+/**
+ * An entry for the append-only audit trail, to be saved with the change it
+ * describes (see Effects). Metadata is redacted.
+ */
+export function auditRow(req: Request, e: AuditInput): AuditRow {
+  return {
+    id: newId(),
+    occurred_at: nowIso(),
+    actor_user_id: e.actorUserId !== undefined ? e.actorUserId : (req.ctx?.user?.id ?? null),
+    org_id: e.orgId ?? null,
+    project_id: e.projectId ?? null,
+    action: e.action,
+    target_type: e.targetType ?? null,
+    target_id: e.targetId ?? null,
+    outcome: e.outcome ?? 'success',
+    request_id: req.ctx?.requestId ?? null,
+    ip: req.ctx?.ip ?? null,
+    metadata_json: JSON.stringify(redact(e.metadata ?? {})),
+  };
 }
 
-export function auditRowToJson(r: Record<string, unknown>) {
+/** Most refusals saved per user and minute: entries are kept for a year, and repeating a refused request costs nothing. */
+export const MAX_REFUSALS_PER_MINUTE = 30;
+interface Refusals { count: number; omitted: number; resetAt: number }
+const refusalsByStore = new WeakMap<Store, Map<string, Refusals>>();
+
+/**
+ * Counts a refusal. Returns null if it is over the limit, and otherwise what its entry
+ * must say about entries left out. The counts are kept per server process.
+ */
+function countRefusal(store: Store, userId: string): Record<string, unknown> | null {
+  const byUser = refusalsByStore.get(store) ?? new Map<string, Refusals>();
+  refusalsByStore.set(store, byUser);
+  const now = Date.now();
+  let r = byUser.get(userId);
+  let omittedBefore = 0;
+  if (!r || now >= r.resetAt) {
+    omittedBefore = r?.omitted ?? 0;
+    for (const [id, old] of byUser) if (now >= old.resetAt + (old.omitted ? 86_400_000 : 0)) byUser.delete(id);
+    byUser.set(userId, r = { count: 0, omitted: 0, resetAt: now + 60_000 });
+  }
+  if (r.count >= MAX_REFUSALS_PER_MINUTE) {
+    r.omitted++;
+    return null;
+  }
+  r.count++;
+  return {
+    ...(omittedBefore ? { omittedBefore } : {}),
+    // Whether more follow is not known yet, and an entry cannot be changed later.
+    ...(r.count === MAX_REFUSALS_PER_MINUTE ? { refusalLimitReached: true } : {}),
+  };
+}
+
+/**
+ * Records something that changed no data: a refusal, a failed attempt or an
+ * administrator's read. Refusals of one user are limited (see countRefusal).
+ */
+export async function audit(store: Store, req: Request, e: AuditInput): Promise<void> {
+  const userId = req.ctx?.user?.id;
+  if (e.outcome !== 'denied' || !userId) return store.insertAudit(auditRow(req, e));
+  const note = countRefusal(store, userId);
+  if (note) await store.insertAudit(auditRow(req, { ...e, metadata: { ...e.metadata, ...note } }));
+}
+
+export function auditRowToJson(row: object) {
+  const r = row as Record<string, unknown>;
   return {
     id: r.id,
     occurredAt: r.occurred_at,

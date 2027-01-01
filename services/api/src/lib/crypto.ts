@@ -1,4 +1,4 @@
-import { randomBytes, scrypt, timingSafeEqual, createHash, randomUUID } from 'node:crypto';
+import { randomBytes, scrypt, timingSafeEqual, createHash } from 'node:crypto';
 import { promisify } from 'node:util';
 
 const scryptAsync = promisify(scrypt) as (pw: string, salt: Buffer, len: number, opts: object) => Promise<Buffer>;
@@ -27,5 +27,27 @@ export const DUMMY_HASH_PROMISE = hashPassword('dummy-password-for-timing');
 
 export const newToken = (bytes = 32) => randomBytes(bytes).toString('base64url');
 export const sha256 = (v: string) => createHash('sha256').update(v).digest('hex');
-export const newId = () => randomUUID();
+// Time-ordered UUIDv7 (RFC 9562) with a monotonic counter within a millisecond,
+// so ids sort in creation order in every store (used as a tie-breaker when
+// several audit events or notifications share a timestamp).
+let lastMs = 0;
+let seq = 0;
+export function newId(): string {
+  let ms = Date.now();
+  if (ms <= lastMs) {
+    seq++;
+    if (seq > 0xfff) { lastMs++; seq = 0; }
+    ms = lastMs;
+  } else {
+    lastMs = ms;
+    seq = randomBytes(2).readUInt16BE(0) & 0x3ff; // random start, leaves headroom
+  }
+  const b = randomBytes(16);
+  b.writeUIntBE(ms, 0, 6);
+  b[6] = 0x70 | (seq >> 8);
+  b[7] = seq & 0xff;
+  b[8] = 0x80 | (b[8] & 0x3f);
+  const h = b.toString('hex');
+  return `${h.slice(0, 8)}-${h.slice(8, 12)}-${h.slice(12, 16)}-${h.slice(16, 20)}-${h.slice(20)}`;
+}
 export const nowIso = () => new Date().toISOString();

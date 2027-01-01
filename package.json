@@ -19,5 +19,11 @@
     "build": "npm run build --workspaces --if-present",
     "verify": "npm run typecheck && npm test && npm run build",
     "start": "npm run start -w @arunga/api"
+  },
+  "config": {
+    "mongodbMemoryServer": {
+      "disablePostinstall": "1",
+      "version": "8.0.17"
+    }
   }
 }

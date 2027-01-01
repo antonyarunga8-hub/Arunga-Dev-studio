@@ -1014,7 +1014,7 @@
         "tags": [
           "Organizations"
         ],
-        "summary": "Remove a member (also removes their project memberships in this org)",
+        "summary": "Remove a member, their project memberships and their pending invitations. Refused while they are the only owner of a project, unless an organization owner takes those projects over with transferProjects=true",
         "security": [
           {
             "sessionCookie": []
@@ -1039,11 +1039,27 @@
             "schema": {
               "type": "string"
             }
+          },
+          {
+            "name": "transferProjects",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "default": "false",
+              "type": "string",
+              "enum": [
+                "true",
+                "false"
+              ]
+            }
           }
         ],
         "responses": {
-          "200": {
-            "description": "OK"
+          "204": {
+            "description": "Removed"
+          },
+          "409": {
+            "description": "Last owner, only owner of a project, or changed meanwhile"
           },
           "default": {
             "description": "Error",
@@ -1059,7 +1075,8 @@
         "x-auth": "session",
         "x-permission": "org.member.manage",
         "x-audit-events": [
-          "org.member.remove"
+          "org.member.remove",
+          "project.ownership.transfer"
         ],
         "x-rate-limit": "general (per IP, per minute)",
         "x-csrf": "X-CSRF-Token required for cookie sessions"
@@ -2305,6 +2322,9 @@
           }
         },
         "x-auth": "platform",
+        "x-audit-events": [
+          "admin.requests.read"
+        ],
         "x-rate-limit": "general (per IP, per minute)",
         "x-csrf": "not required"
       }
@@ -2314,7 +2334,7 @@
         "tags": [
           "Admin"
         ],
-        "summary": "Full lifecycle of one request: log entry plus audit events it produced",
+        "summary": "Full lifecycle of one request: log entry plus, for administrators, the audit events it produced",
         "security": [
           {
             "sessionCookie": []
@@ -2349,6 +2369,9 @@
           }
         },
         "x-auth": "platform",
+        "x-audit-events": [
+          "admin.request.read"
+        ],
         "x-rate-limit": "general (per IP, per minute)",
         "x-csrf": "not required"
       }
@@ -2437,9 +2460,217 @@
             }
           }
         },
-        "x-auth": "platform",
+        "x-auth": "platform_admin",
+        "x-audit-events": [
+          "admin.audit.read"
+        ],
         "x-rate-limit": "general (per IP, per minute)",
         "x-csrf": "not required"
+      }
+    },
+    "/api/v1/admin/users/lookup": {
+      "post": {
+        "tags": [
+          "Admin"
+        ],
+        "summary": "Find an account by its exact email address",
+        "security": [
+          {
+            "sessionCookie": []
+          },
+          {
+            "bearer": []
+          }
+        ],
+        "parameters": [],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$schema": "https://json-schema.org/draft/2020-12/schema",
+                "type": "object",
+                "properties": {
+                  "email": {
+                    "type": "string",
+                    "maxLength": 254,
+                    "format": "email",
+                    "pattern": "^(?:[A-Za-z0-9_'+\\-]+\\.)*[A-Za-z0-9_'+\\-]*[A-Za-z0-9_+-]@(?:[A-Za-z0-9][A-Za-z0-9\\-]*\\.)+[A-Za-z]{2,}$"
+                  }
+                },
+                "required": [
+                  "email"
+                ],
+                "additionalProperties": false
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "OK"
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        },
+        "x-auth": "platform_admin",
+        "x-audit-events": [
+          "admin.user.read"
+        ],
+        "x-rate-limit": "general (per IP, per minute)",
+        "x-csrf": "X-CSRF-Token required for cookie sessions"
+      }
+    },
+    "/api/v1/admin/users/{userId}/suspend": {
+      "post": {
+        "tags": [
+          "Admin"
+        ],
+        "summary": "Suspend an account: blocks sign-in, revokes every session and withdraws the pending invitations it sent",
+        "security": [
+          {
+            "sessionCookie": []
+          },
+          {
+            "bearer": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "userId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$schema": "https://json-schema.org/draft/2020-12/schema",
+                "type": "object",
+                "properties": {
+                  "reason": {
+                    "type": "string",
+                    "minLength": 3,
+                    "maxLength": 500
+                  }
+                },
+                "required": [
+                  "reason"
+                ],
+                "additionalProperties": false
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Changed"
+          },
+          "409": {
+            "description": "The account is not active, is your own, or has a platform role"
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        },
+        "x-auth": "platform_admin",
+        "x-audit-events": [
+          "admin.user.suspend"
+        ],
+        "x-rate-limit": "general (per IP, per minute)",
+        "x-csrf": "X-CSRF-Token required for cookie sessions"
+      }
+    },
+    "/api/v1/admin/users/{userId}/reinstate": {
+      "post": {
+        "tags": [
+          "Admin"
+        ],
+        "summary": "Reinstate a suspended account",
+        "security": [
+          {
+            "sessionCookie": []
+          },
+          {
+            "bearer": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "userId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$schema": "https://json-schema.org/draft/2020-12/schema",
+                "type": "object",
+                "properties": {
+                  "reason": {
+                    "type": "string",
+                    "minLength": 3,
+                    "maxLength": 500
+                  }
+                },
+                "required": [
+                  "reason"
+                ],
+                "additionalProperties": false
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Changed"
+          },
+          "409": {
+            "description": "The account is not suspended, is your own, or has a platform role"
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        },
+        "x-auth": "platform_admin",
+        "x-audit-events": [
+          "admin.user.reinstate"
+        ],
+        "x-rate-limit": "general (per IP, per minute)",
+        "x-csrf": "X-CSRF-Token required for cookie sessions"
       }
     }
   },
@@ -2473,6 +2704,7 @@
                   "CSRF_FAILED",
                   "ORIGIN_REJECTED",
                   "PAYLOAD_TOO_LARGE",
+                  "UNAVAILABLE",
                   "INTERNAL"
                 ]
               },

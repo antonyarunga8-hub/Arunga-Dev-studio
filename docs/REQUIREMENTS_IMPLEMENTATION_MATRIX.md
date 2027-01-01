@@ -1,6 +1,6 @@
 # Requirements-to-Implementation Matrix
 
-Audit date: 2026-12-23. Compares the 13-page blueprint (§1–37), the documentation set, the 5 ADRs and `REQUIREMENTS_TRACEABILITY.md` against the code at the time of the audit. No requirement has been added beyond those sources.
+Audit date: 2026-12-23. Compares the 13-page blueprint (§1–37), the documentation set, the 5 ADRs and `REQUIREMENTS_TRACEABILITY.md` against the code at the time of the audit. No requirement has been added beyond those sources. This is a snapshot of that date; for later changes, including Phase 1C, see `IMPLEMENTATION_STATUS.md` and `REQUIREMENTS_TRACEABILITY.md`.
 
 Classification:
 - **IT** — Implemented and tested (automated tests exist and pass)

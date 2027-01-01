@@ -13,3 +13,6 @@ coverage/
 
 # Machine-specific editor/agent config
 .claude/
+
+# Written by the data migration tool
+migration-manifest-*.json

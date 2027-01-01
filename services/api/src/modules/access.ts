@@ -4,19 +4,18 @@
 import type { Request } from 'express';
 import { orgPermissions, projectPermissions, isOrgRole, isProjectRole } from '@arunga/permissions';
 import type { OrgRole, Permission, ProjectRole } from '@arunga/permissions';
-import { one } from '../db/database.ts';
-import type { Db, Row } from '../db/database.ts';
+import type { Caller, OrgRow, ProjectRow, Store } from '../store/types.ts';
 import { AppError, forbidden, notFound } from '../lib/errors.ts';
 import { audit } from './audit.ts';
 
-export function orgRoleOf(db: Db, orgId: string, userId: string): OrgRole | null {
-  const r = one<{ role: string }>(db, 'SELECT role FROM org_members WHERE org_id = ? AND user_id = ?', orgId, userId);
-  return r && isOrgRole(r.role) ? r.role : null;
+export async function orgRoleOf(store: Store, orgId: string, userId: string): Promise<OrgRole | null> {
+  const r = await store.getOrgRole(orgId, userId);
+  return isOrgRole(r) ? r : null;
 }
 
-export function projectRoleOf(db: Db, projectId: string, userId: string): ProjectRole | null {
-  const r = one<{ role: string }>(db, 'SELECT role FROM project_members WHERE project_id = ? AND user_id = ?', projectId, userId);
-  return r && isProjectRole(r.role) ? r.role : null;
+export async function projectRoleOf(store: Store, projectId: string, userId: string): Promise<ProjectRole | null> {
+  const r = await store.getProjectRole(projectId, userId);
+  return isProjectRole(r) ? r : null;
 }
 
 function uid(req: Request): string {
@@ -25,48 +24,57 @@ function uid(req: Request): string {
 }
 
 export interface OrgAccess {
-  org: Row;
+  org: OrgRow;
   role: OrgRole;
   perms: Set<Permission>;
+  /** For the `by` effect of every change this access allows. */
+  by: Caller;
 }
 
-export function requireOrg(db: Db, req: Request, orgId: string, perm: Permission): OrgAccess {
+export async function requireOrg(store: Store, req: Request, orgId: string, perm: Permission): Promise<OrgAccess> {
   const userId = uid(req);
-  const org = one(db, 'SELECT * FROM organizations WHERE id = ?', orgId);
-  const role = org ? orgRoleOf(db, orgId, userId) : null;
+  const org = await store.getOrg(orgId);
+  const role = org ? await orgRoleOf(store, orgId, userId) : null;
   if (!org || !role) throw notFound('Organization');
   const perms = orgPermissions(role);
   if (!perms.has(perm)) {
-    audit(db, req, { action: 'authz.denied', outcome: 'denied', orgId, targetType: 'organization', targetId: orgId, metadata: { permission: perm } });
+    await audit(store, req, { action: 'authz.denied', outcome: 'denied', orgId, targetType: 'organization', targetId: orgId, metadata: { permission: perm } });
     throw forbidden(perm);
   }
-  return { org, role, perms };
+  return { org, role, perms, by: { userId, org: { id: orgId, role } } };
 }
 
 export interface ProjectAccess {
-  project: Row;
+  project: ProjectRow;
   orgRole: OrgRole | null;
   projectRole: ProjectRole | null;
   perms: Set<Permission>;
+  /** For the `by` effect of every change this access allows. */
+  by: Caller;
 }
 
-export function projectAccess(db: Db, req: Request, projectId: string): ProjectAccess {
+export async function projectAccess(store: Store, req: Request, projectId: string): Promise<ProjectAccess> {
   const userId = uid(req);
-  const project = one(db, 'SELECT * FROM projects WHERE id = ?', projectId);
+  const project = await store.getProject(projectId);
   if (!project) throw notFound('Project');
-  const orgRole = orgRoleOf(db, String(project.org_id), userId);
+  const orgRole = await orgRoleOf(store, project.org_id, userId);
   // Project roles only count while the user is still a member of the owning org.
-  const projectRole = orgRole ? projectRoleOf(db, projectId, userId) : null;
+  const projectRole = orgRole ? await projectRoleOf(store, projectId, userId) : null;
   const perms = projectPermissions(orgRole, projectRole);
   if (perms.size === 0) throw notFound('Project');
-  return { project, orgRole, projectRole, perms };
+  const by: Caller = {
+    userId,
+    ...(orgRole ? { org: { id: project.org_id, role: orgRole } } : {}),
+    ...(projectRole ? { project: { id: projectId, role: projectRole } } : {}),
+  };
+  return { project, orgRole, projectRole, perms, by };
 }
 
-export function requireProject(db: Db, req: Request, projectId: string, perm: Permission): ProjectAccess {
-  const access = projectAccess(db, req, projectId);
+export async function requireProject(store: Store, req: Request, projectId: string, perm: Permission): Promise<ProjectAccess> {
+  const access = await projectAccess(store, req, projectId);
   if (!access.perms.has(perm)) {
-    audit(db, req, {
-      action: 'authz.denied', outcome: 'denied', orgId: String(access.project.org_id), projectId,
+    await audit(store, req, {
+      action: 'authz.denied', outcome: 'denied', orgId: access.project.org_id, projectId,
       targetType: 'project', targetId: projectId, metadata: { permission: perm },
     });
     throw forbidden(perm);

@@ -26,7 +26,7 @@ test('production refuses unsafe defaults', () => {
 });
 
 test('accepting a project invitation never changes an existing project role', async () => {
-  const { app } = makeApp();
+  const { app } = await makeApp();
   const owner = await signUp(app);
   const org = await createOrg(owner);
   const project = await createProject(owner, org.id);
@@ -42,7 +42,7 @@ test('accepting a project invitation never changes an existing project role', as
 
 test('when WEB_DIST_PATH is set the API serves the SPA with history fallback, and /api stays JSON', async () => {
   const dist = fileURLToPath(new URL('./fixtures/web', import.meta.url));
-  const { app } = makeApp({ webDistPath: dist });
+  const { app } = await makeApp({ webDistPath: dist });
   const root = await request(app).get('/').set('Accept', 'text/html');
   assert.equal(root.status, 200);
   assert.match(root.text, /fixture/);

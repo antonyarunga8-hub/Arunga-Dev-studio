@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react';
 import type { FormEvent } from 'react';
 import { ORG_ROLES, PROJECT_ROLES } from '@arunga/permissions';
-import { api, newIdempotencyKey } from '../api.ts';
+import { api, ApiError, create } from '../api.ts';
 import type { AuditEvent, Invitation, Member, Org, Project } from '../api.ts';
 import { useSession } from '../App.tsx';
 import { linkProps, navigate } from '../router.ts';
@@ -17,7 +17,7 @@ export function Dashboard({ orgId }: { orgId?: string }) {
   }, [orgId, current]);
   if (!current) return <CreateOrgPanel first />;
   if (!orgId) return null;
-  return <OrgHome orgId={orgId} />;
+  return <OrgHome key={orgId} orgId={orgId} />;
 }
 
 function CreateOrgPanel({ first = false }: { first?: boolean }) {
@@ -26,7 +26,7 @@ function CreateOrgPanel({ first = false }: { first?: boolean }) {
   const { pending, error, run } = useAction();
   async function submit(e: FormEvent) {
     e.preventDefault();
-    const r = await run(() => api<{ organization: Org }>('POST', '/organizations', { name }, { 'Idempotency-Key': newIdempotencyKey() }));
+    const r = await run(() => create<{ organization: Org }>('/organizations', { name }));
     if (r) {
       await refresh();
       navigate(`/orgs/${r.organization.id}`);
@@ -115,7 +115,7 @@ function NewProject({ orgId, onCreated }: { orgId: string; onCreated: (p: Projec
   const { pending, error, run } = useAction();
   async function submit(e: FormEvent) {
     e.preventDefault();
-    const r = await run(() => api<{ project: Project }>('POST', '/projects', { orgId, name, description }, { 'Idempotency-Key': newIdempotencyKey() }));
+    const r = await run(() => create<{ project: Project }>('/projects', { orgId, name, description }));
     if (r) onCreated(r.project);
   }
   return (
@@ -252,12 +252,29 @@ function AddProjectMember({ orgId, projectId, existing, onAdded }: { orgId: stri
   );
 }
 
-function MemberTable({ members, roles, canManage, onRole, onRemove, onChanged }: {
+function MemberTable({ members, roles, canManage, onTakeOver, onRole, onRemove, onChanged }: {
   members: Member[]; roles: readonly string[]; canManage: boolean;
   onRole: (userId: string, role: string) => Promise<unknown>; onRemove: (userId: string) => Promise<unknown>; onChanged: () => void;
+  /** Removes the member and makes the caller owner of the projects only the member owned. */
+  onTakeOver?: (userId: string) => Promise<unknown>;
 }) {
   const { user } = useSession();
   const { pending, error, run } = useAction();
+  async function remove(m: Member) {
+    if (!confirm(`Remove ${m.displayName}?`)) return;
+    await run(async () => {
+      try {
+        await onRemove(m.userId);
+      } catch (e) {
+        const d = e instanceof ApiError ? (e.details as { reason?: string; projects?: { name: string }[] } | undefined) : undefined;
+        if (d?.reason !== 'sole_project_owner' || !onTakeOver || m.userId === user.id) throw e;
+        const names = (d.projects ?? []).map((p) => p.name).join(', ');
+        if (!confirm(`${m.displayName} is the only owner of: ${names}.\n\nBecome the owner yourself and remove them?`)) throw e;
+        await onTakeOver(m.userId);
+      }
+    });
+    onChanged();
+  }
   if (!members.length) return <Empty title="No members" />;
   return (
     <>
@@ -278,7 +295,7 @@ function MemberTable({ members, roles, canManage, onRole, onRemove, onChanged }:
               </td>
               {canManage && (
                 <td><button className="btn btn-ghost btn-sm" disabled={pending}
-                  onClick={async () => { if (confirm(`Remove ${m.displayName}?`)) { await run(() => onRemove(m.userId)); onChanged(); } }}>Remove</button></td>
+                  onClick={() => void remove(m)}>Remove</button></td>
               )}
             </tr>
           ))}
@@ -313,6 +330,7 @@ export function OrgMembersPage({ orgId }: { orgId: string }) {
           <MemberTable members={members.data!.members} roles={ORG_ROLES} canManage={perms.has('org.member.manage')}
             onRole={(uid, role) => api('PATCH', `/organizations/${orgId}/members/${uid}`, { role })}
             onRemove={(uid) => api('DELETE', `/organizations/${orgId}/members/${uid}`)}
+            onTakeOver={org.data!.organization.myRole === 'owner' ? (uid) => api('DELETE', `/organizations/${orgId}/members/${uid}?transferProjects=true`) : undefined}
             onChanged={members.reload} />
         )}
       </section>
@@ -349,13 +367,17 @@ function InviteForm({ orgId, onInvited }: { orgId: string; onInvited: () => void
   const [email, setEmail] = useState('');
   const [orgRole, setOrgRole] = useState('member');
   const [link, setLink] = useState<string | null>(null);
+  const [linkLost, setLinkLost] = useState(false);
   const { pending, error, run } = useAction();
   async function submit(e: FormEvent) {
     e.preventDefault();
     setLink(null);
-    const r = await run(() => api<{ acceptToken: string }>('POST', `/organizations/${orgId}/invitations`, { email, orgRole }, { 'Idempotency-Key': newIdempotencyKey() }));
+    setLinkLost(false);
+    const r = await run(() => create<{ acceptToken?: string }>(`/organizations/${orgId}/invitations`, { email, orgRole }));
     if (r) {
-      setLink(`${location.origin}/invite?token=${encodeURIComponent(r.acceptToken)}`);
+      // Missing when an earlier attempt had succeeded unnoticed: the token is never stored, so it cannot be shown again.
+      if (r.acceptToken) setLink(`${location.origin}/invite?token=${encodeURIComponent(r.acceptToken)}`);
+      else setLinkLost(true);
       setEmail('');
       onInvited();
     }
@@ -368,6 +390,11 @@ function InviteForm({ orgId, onInvited }: { orgId: string; onInvited: () => void
       </Field>
       <ErrorBox error={error} />
       <button className="btn btn-primary full" disabled={pending}>Create invitation</button>
+      {linkLost && (
+        <div className="alert alert-info" role="status">
+          <strong>This invitation was already created</strong> by an earlier attempt whose answer was lost, and its one-time link cannot be shown again. Revoke it and invite the person again to get a new link.
+        </div>
+      )}
       {link && (
         <div className="alert alert-info" role="status">
           <strong>No email provider is configured.</strong> Share this one-time link with the invitee yourself. It is shown only once.

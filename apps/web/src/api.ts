@@ -25,6 +25,12 @@ export class ApiError extends Error {
 let csrfToken: string | null = null;
 export const setCsrf = (t: string | null) => { csrfToken = t; };
 
+let onSessionLost: () => void = () => {};
+/** Called when a request shows that the session has ended (expired, revoked or suspended). */
+export const setSessionLostHandler = (fn: () => void) => { onSessionLost = fn; };
+// Here a 401 means a wrong password, not a lost session.
+const PASSWORD_CHECKS = ['/auth/login', '/auth/password'];
+
 export async function api<T = unknown>(method: string, path: string, body?: unknown, headers: Record<string, string> = {}): Promise<T> {
   const h: Record<string, string> = { Accept: 'application/json', ...headers };
   if (body !== undefined) h['Content-Type'] = 'application/json';
@@ -37,11 +43,35 @@ export async function api<T = unknown>(method: string, path: string, body?: unkn
   }
   if (res.status === 204) return undefined as T;
   const json = await res.json().catch(() => null);
+  if (res.status === 401 && !PASSWORD_CHECKS.includes(path)) onSessionLost();
   if (!res.ok) throw new ApiError(res.status, json?.error ?? { code: 'UNKNOWN', message: `HTTP ${res.status}` });
   return json as T;
 }
 
-export const newIdempotencyKey = () => crypto.randomUUID();
+/** Ends the session. Fails if it may still be active: nobody must believe they are signed out when they are not. */
+export async function signOut(): Promise<void> {
+  try {
+    await api('POST', '/auth/logout');
+  } catch (e) {
+    if (!(e instanceof ApiError && e.status === 401)) throw e; // 401: it had already ended
+  }
+}
+
+/** Keys of creations that have not succeeded yet, by what they create. */
+const unfinished = new Map<string, string>();
+
+/**
+ * Creates something, at most once: after a failure it may exist all the same (the
+ * answer was lost), so sending the same input again reuses the Idempotency-Key.
+ */
+export async function create<T>(path: string, body: unknown): Promise<T> {
+  const what = `${path} ${JSON.stringify(body)}`;
+  const key = unfinished.get(what) ?? crypto.randomUUID();
+  unfinished.set(what, key);
+  const created = await api<T>('POST', path, body, { 'Idempotency-Key': key });
+  unfinished.delete(what);
+  return created;
+}
 
 // ---- Types mirrored from the API (Phase 1) ---------------------------------
 export interface Settings {

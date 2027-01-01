@@ -1,19 +1,22 @@
-// Platform administration (blueprint §22). Read-only, platform-role gated.
-// Shows only metadata already stored without secrets or request bodies.
+// Platform administration (blueprint §22), platform-role gated. Shows only
+// metadata already stored without secrets or request bodies. Support engineers
+// can see health and the request log; audit events and accounts are for
+// administrators. Every read of user activity is audited.
 import { Router } from 'express';
 import { z } from 'zod';
-import { all, one } from '../db/database.ts';
 import type { Services } from '../lib/context.ts';
+import type { UserRow } from '../store/types.ts';
 import { nowIso } from '../lib/crypto.ts';
+import { conflict, notFound } from '../lib/errors.ts';
 import { route } from '../lib/route.ts';
-import { auditRowToJson } from './audit.ts';
+import { audit, auditRow, auditRowToJson } from './audit.ts';
 
 const STARTED_AT = new Date().toISOString();
 
 export function adminRouter(s: Services): Router {
   const r = Router();
   const P = '/api/v1';
-  const db = s.db;
+  const db = s.store;
 
   route(r, P, db, {
     method: 'get', path: '/health/live', tag: 'Health', auth: 'public',
@@ -24,12 +27,12 @@ export function adminRouter(s: Services): Router {
   route(r, P, db, {
     method: 'get', path: '/health/ready', tag: 'Health', auth: 'public',
     summary: 'Readiness: database reachable and migrated',
-    handler: (_req, res) => {
+    handler: async (_req, res) => {
       try {
-        const m = one<{ v: number }>(db, 'SELECT MAX(id) AS v FROM schema_migrations');
-        res.json({ status: 'ready', checks: { database: 'ok', schemaVersion: Number(m?.v ?? 0) } });
+        const { schemaVersion } = await db.ping();
+        res.json({ status: 'ready', checks: { database: 'ok', driver: db.driver, schemaVersion } });
       } catch {
-        res.status(503).json({ status: 'not_ready', checks: { database: 'failed' } });
+        res.status(503).json({ status: 'not_ready', checks: { database: 'failed', driver: db.driver } });
       }
     },
   });
@@ -37,33 +40,34 @@ export function adminRouter(s: Services): Router {
   route(r, P, db, {
     method: 'get', path: '/admin/health', tag: 'Admin', auth: 'platform',
     summary: 'Operational overview computed from live data',
-    handler: (_req, res) => {
+    handler: async (_req, res) => {
       const since = new Date(Date.now() - 3_600_000).toISOString();
-      const count = (sql: string, ...p: unknown[]) => Number(one<{ c: number }>(db, sql, ...p)!.c);
+      const [totals, recent, authFailures, permissionDenials] = await Promise.all([
+        db.counts(nowIso()),
+        db.requestLogDurationsSince(since),
+        db.countAudit({ since, action: 'auth.login', outcome: 'failure' }),
+        db.countAudit({ since, outcome: 'denied' }),
+      ]);
       res.json({
         generatedAt: nowIso(),
         processStartedAt: STARTED_AT,
         uptimeSeconds: Math.round(process.uptime()),
         memoryRssMb: Math.round(process.memoryUsage().rss / 1048576),
-        totals: {
-          users: count('SELECT COUNT(*) AS c FROM users'),
-          organizations: count('SELECT COUNT(*) AS c FROM organizations'),
-          projects: count('SELECT COUNT(*) AS c FROM projects'),
-          activeSessions: count('SELECT COUNT(*) AS c FROM sessions WHERE revoked_at IS NULL AND expires_at > ?', nowIso()),
-        },
+        totals,
         lastHour: {
-          requests: count('SELECT COUNT(*) AS c FROM request_log WHERE occurred_at > ?', since),
-          serverErrors: count('SELECT COUNT(*) AS c FROM request_log WHERE occurred_at > ? AND status >= 500', since),
-          clientErrors: count('SELECT COUNT(*) AS c FROM request_log WHERE occurred_at > ? AND status BETWEEN 400 AND 499', since),
-          authFailures: count("SELECT COUNT(*) AS c FROM audit_events WHERE occurred_at > ? AND action = 'auth.login' AND outcome = 'failure'", since),
-          permissionDenials: count("SELECT COUNT(*) AS c FROM audit_events WHERE occurred_at > ? AND outcome = 'denied'", since),
-          rateLimited: count("SELECT COUNT(*) AS c FROM request_log WHERE occurred_at > ? AND error_code = 'RATE_LIMITED'", since),
-          p95LatencyMs: p95(all<{ d: number }>(db, 'SELECT duration_ms AS d FROM request_log WHERE occurred_at > ? ORDER BY duration_ms', since).map((x) => Number(x.d))),
+          requests: recent.length,
+          serverErrors: recent.filter((x) => Number(x.status) >= 500).length,
+          clientErrors: recent.filter((x) => Number(x.status) >= 400 && Number(x.status) <= 499).length,
+          authFailures,
+          permissionDenials,
+          rateLimited: recent.filter((x) => x.error_code === 'RATE_LIMITED').length,
+          p95LatencyMs: p95(recent.map((x) => Number(x.duration_ms)).sort((a, b) => a - b)),
         },
         // Subsystems that do not exist yet are reported honestly rather than shown as healthy.
         subsystems: {
           api: 'operational',
           database: 'operational',
+          databaseDriver: db.driver,
           aiOrchestrator: 'not_implemented',
           executionBroker: 'not_implemented',
           collaboration: 'not_implemented',
@@ -77,7 +81,7 @@ export function adminRouter(s: Services): Router {
 
   route(r, P, db, {
     method: 'get', path: '/admin/requests', tag: 'Admin', auth: 'platform',
-    summary: 'Search the request log (metadata only, no bodies)',
+    summary: 'Search the request log (metadata only, no bodies)', audit: ['admin.requests.read'],
     query: z.object({
       requestId: z.string().max(64).optional(),
       userId: z.uuid().optional(),
@@ -89,23 +93,14 @@ export function adminRouter(s: Services): Router {
       to: z.iso.datetime().optional(),
       limit: z.coerce.number().int().min(1).max(500).default(100),
     }),
-    handler: (_req, res, { query }) => {
-      const where: string[] = [];
-      const params: unknown[] = [];
-      if (query.requestId) { where.push('r.request_id = ?'); params.push(query.requestId); }
-      if (query.userId) { where.push('r.user_id = ?'); params.push(query.userId); }
-      if (query.route) { where.push('r.route LIKE ?'); params.push(`%${query.route}%`); }
-      if (query.method) { where.push('r.method = ?'); params.push(query.method); }
-      if (query.statusClass) { const b = Number(query.statusClass[0]) * 100; where.push('r.status BETWEEN ? AND ?'); params.push(b, b + 99); }
-      if (query.errorCode) { where.push('r.error_code = ?'); params.push(query.errorCode); }
-      if (query.from) { where.push('r.occurred_at >= ?'); params.push(query.from); }
-      if (query.to) { where.push('r.occurred_at <= ?'); params.push(query.to); }
-      const rows = all(
-        db,
-        `SELECT r.*, u.email AS user_email FROM request_log r LEFT JOIN users u ON u.id = r.user_id
-         ${where.length ? 'WHERE ' + where.join(' AND ') : ''} ORDER BY r.id DESC LIMIT ?`,
-        ...params, query.limit,
-      );
+    handler: async (req, res, { query }) => {
+      await audit(db, req, { action: 'admin.requests.read', metadata: { filters: query } });
+      const b = query.statusClass ? Number(query.statusClass[0]) * 100 : undefined;
+      const rows = await db.queryRequestLog({
+        requestId: query.requestId, userId: query.userId, routeContains: query.route, method: query.method,
+        statusMin: b, statusMax: b !== undefined ? b + 99 : undefined, errorCode: query.errorCode,
+        from: query.from, to: query.to, limit: query.limit,
+      });
       res.json({
         requests: rows.map((x) => ({
           requestId: x.request_id, occurredAt: x.occurred_at, method: x.method, route: x.route, path: x.path,
@@ -117,24 +112,27 @@ export function adminRouter(s: Services): Router {
 
   route(r, P, db, {
     method: 'get', path: '/admin/requests/:requestId', tag: 'Admin', auth: 'platform',
-    summary: 'Full lifecycle of one request: log entry plus audit events it produced',
-    handler: (req, res) => {
+    summary: 'Full lifecycle of one request: log entry plus, for administrators, the audit events it produced', audit: ['admin.request.read'],
+    handler: async (req, res) => {
       const rid = String(req.params.requestId);
-      const entries = all(db, 'SELECT * FROM request_log WHERE request_id = ? ORDER BY id', rid);
-      const events = all(db, 'SELECT e.*, u.email AS actor_email FROM audit_events e LEFT JOIN users u ON u.id = e.actor_user_id WHERE e.request_id = ? ORDER BY e.occurred_at', rid);
+      const entries = (await db.queryRequestLog({ requestId: rid, limit: 50 })).reverse();
+      const canSeeAudit = req.ctx.user!.platformRole === 'platform_admin';
+      const events = canSeeAudit ? await db.queryAudit({ requestId: rid, limit: 500, ascending: true }) : [];
+      await audit(db, req, { action: 'admin.request.read', targetType: 'request', targetId: rid.slice(0, 64) });
       res.json({
         requestId: rid,
         found: entries.length > 0,
         entries: entries.map((x) => ({ occurredAt: x.occurred_at, method: x.method, route: x.route, status: x.status, durationMs: x.duration_ms, userId: x.user_id, errorCode: x.error_code })),
         auditEvents: events.map(auditRowToJson),
+        auditEventsHidden: !canSeeAudit,
         troubleshooting: entries.map((x) => troubleshoot(String(x.error_code ?? ''), Number(x.status))),
       });
     },
   });
 
   route(r, P, db, {
-    method: 'get', path: '/admin/audit', tag: 'Admin', auth: 'platform',
-    summary: 'Platform-wide audit search',
+    method: 'get', path: '/admin/audit', tag: 'Admin', auth: 'platform_admin',
+    summary: 'Platform-wide audit search', audit: ['admin.audit.read'],
     query: z.object({
       action: z.string().max(80).optional(),
       outcome: z.enum(['success', 'denied', 'failure']).optional(),
@@ -142,22 +140,49 @@ export function adminRouter(s: Services): Router {
       actorUserId: z.uuid().optional(),
       limit: z.coerce.number().int().min(1).max(500).default(100),
     }),
-    handler: (_req, res, { query }) => {
-      const where: string[] = [];
-      const params: unknown[] = [];
-      if (query.action) { where.push('e.action = ?'); params.push(query.action); }
-      if (query.outcome) { where.push('e.outcome = ?'); params.push(query.outcome); }
-      if (query.orgId) { where.push('e.org_id = ?'); params.push(query.orgId); }
-      if (query.actorUserId) { where.push('e.actor_user_id = ?'); params.push(query.actorUserId); }
-      const rows = all(
-        db,
-        `SELECT e.*, u.email AS actor_email FROM audit_events e LEFT JOIN users u ON u.id = e.actor_user_id
-         ${where.length ? 'WHERE ' + where.join(' AND ') : ''} ORDER BY e.occurred_at DESC LIMIT ?`,
-        ...params, query.limit,
-      );
+    handler: async (req, res, { query }) => {
+      await audit(db, req, { action: 'admin.audit.read', metadata: { filters: query } });
+      const rows = await db.queryAudit({ action: query.action, outcome: query.outcome, orgId: query.orgId, actorUserId: query.actorUserId, limit: query.limit });
       res.json({ events: rows.map(auditRowToJson) });
     },
   });
+
+  const accountJson = (u: UserRow) => ({ id: u.id, email: u.email, displayName: u.display_name, status: u.status, platformRole: u.platform_role, createdAt: u.created_at });
+
+  route(r, P, db, {
+    // POST, so that the email address does not end up in URLs and access logs.
+    method: 'post', path: '/admin/users/lookup', tag: 'Admin', auth: 'platform_admin',
+    summary: 'Find an account by its exact email address', audit: ['admin.user.read'],
+    body: z.object({ email: z.email().max(254).transform((v) => v.toLowerCase()) }).strict(),
+    handler: async (req, res, { body }) => {
+      const user = await db.getUserByEmail(body.email);
+      await audit(db, req, { action: 'admin.user.read', targetType: 'user', targetId: user?.id ?? null });
+      if (!user) throw notFound('Account');
+      res.json({ user: accountJson(user) });
+    },
+  });
+
+  for (const [action, from, to] of [['suspend', 'active', 'suspended'], ['reinstate', 'suspended', 'active']] as const) {
+    route(r, P, db, {
+      method: 'post', path: `/admin/users/:userId/${action}`, tag: 'Admin', auth: 'platform_admin',
+      summary: action === 'suspend' ? 'Suspend an account: blocks sign-in, revokes every session and withdraws the pending invitations it sent' : 'Reinstate a suspended account',
+      audit: [`admin.user.${action}`],
+      body: z.object({ reason: z.string().trim().min(3).max(500) }).strict(),
+      responses: { 200: 'Changed', 409: `The account is not ${from}, is your own, or has a platform role` },
+      handler: async (req, res, { body }) => {
+        const user = await db.getUserById(String(req.params.userId));
+        if (!user) throw notFound('Account');
+        if (user.id === req.ctx.user!.id) throw conflict('You cannot change the status of your own account');
+        if (user.platform_role) throw conflict('Remove the platform role first (grant-role script)');
+        const changed = await db.setUserStatus(user.id, from, to, nowIso(), {
+          by: { userId: req.ctx.user!.id, platformRole: 'platform_admin' },
+          audit: [auditRow(req, { action: `admin.user.${action}`, targetType: 'user', targetId: user.id, metadata: { reason: body.reason } })],
+        });
+        if (!changed) throw conflict(`This account is not ${from}`);
+        res.json({ user: accountJson((await db.getUserById(user.id))!) });
+      },
+    });
+  }
 
   return r;
 }
@@ -176,6 +201,7 @@ const GUIDE: Record<string, { classification: string; steps: string[]; retryable
   VALIDATION_FAILED: { classification: 'client/validation', retryable: false, steps: ['Inspect error details returned to the client', 'Compare request against the OpenAPI schema'] },
   VERSION_CONFLICT: { classification: 'concurrency', retryable: true, steps: ['Reload the resource and reapply the change'] },
   RATE_LIMITED: { classification: 'rate_limit', retryable: true, steps: ['Wait for Retry-After', 'Investigate abusive IPs if repeated'] },
+  UNAVAILABLE: { classification: 'server/database', retryable: true, steps: ['Check database readiness (/health/ready)', 'Check the database provider status and network access list'] },
   INTERNAL: { classification: 'server', retryable: true, steps: ['Search server logs for this requestId', 'Check database readiness (/health/ready)', 'Open an incident if repeated'] },
 };
 

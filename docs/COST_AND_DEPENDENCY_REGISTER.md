@@ -8,10 +8,11 @@ Date: 2026-12-23. **No spending has occurred and no accounts have been created.*
 |---|---|---|---|---|
 | Node.js 26 (incl. `node:sqlite`, `node:test`) | API runtime, DB, tests | MIT | 0 | n/a |
 | express 5, helmet 8, zod 4 | HTTP, headers, validation | MIT | 0 | n/a |
+| mongodb 7 (driver); mongodb-memory-server 12 (tests only) | MongoDB storage and its tests | Apache-2.0 / MIT | 0 | n/a |
 | React 19, Vite 8, @vitejs/plugin-react 6 | Web app | MIT | 0 | n/a |
 | TypeScript 5.9, supertest | Type checking, API tests | Apache-2.0 / MIT | 0 | n/a |
 
-`npm install` reported 0 known vulnerabilities on 2026-12-23.
+`npm audit` reported 0 known vulnerabilities on 2026-12-30, after `mongodb` was upgraded from 6.22.0 to 7.10.1 (CVE-2026-126837, critical, and CVE-2026-126835; neither is fixed in version 6). `mongodb-memory-server` was upgraded to 12.1.0 for the same reason.
 
 ## Required for later phases (each needs owner approval)
 

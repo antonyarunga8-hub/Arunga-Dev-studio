@@ -26,15 +26,20 @@ First admin: register through the site, then on the host run `npm run grant-role
 ### Environment variables
 | Variable | Required in production | Notes |
 |---|---|---|
-| `NODE_ENV` | `production` | Enables the safety checks and Secure cookies |
+| `NODE_ENV` | `production` | Enables the safety checks and Secure cookies. Any value other than `development`, `test` or `production` is refused at startup |
 | `PORT` | set by host | Falls back to `API_PORT`, then 4000 |
-| `DATABASE_PATH` | yes | Must be on **persistent** storage |
+| `DATABASE_PATH` | yes, with SQLite | Must be on **persistent** storage |
+| `DATABASE_DRIVER`, `MONGODB_URI`, `MONGODB_DB_NAME` | with MongoDB | No default database name; `NODE_ENV` must also be set explicitly. `MONGODB_URI` is a secret |
 | `ALLOWED_ORIGINS` | yes | `https://` origins only |
 | `WEB_DIST_PATH` | yes for single-service | `../../apps/web/dist` relative to `services/api` |
-| `SESSION_TTL_DAYS` | no | Default 14 |
+| `SESSION_TTL_DAYS` | no | Default 14; whole number, 1–365 |
+| `TRUST_PROXY` | no | Number of reverse proxies, 0–10. Default 1 in production |
 | `PLATFORM_ADMIN_EMAILS` | — | Ignored in production |
 
-There are no secrets in Phase 1: no API keys or third-party credentials are needed.
+With SQLite there are no secrets: no API keys or third-party credentials are needed. With MongoDB, `MONGODB_URI` contains the database password and belongs in the host's secret settings.
+
+### Health checks
+Use `/api/v1/health/live` to decide whether to restart the process: it does not depend on the database. `/api/v1/health/ready` answers 503 while the database cannot be reached; other requests then get 503 `UNAVAILABLE` with `Retry-After`.
 
 ## Database strategy
 The production database must not be the local development SQLite file, and must survive restarts and redeploys. Options:

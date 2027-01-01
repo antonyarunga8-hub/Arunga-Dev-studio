@@ -2,7 +2,8 @@ import { useState } from 'react';
 import type { FormEvent } from 'react';
 import { api } from '../api.ts';
 import type { AuditEvent } from '../api.ts';
-import { ErrorBox, Empty, Loading, fmtTime, useLoad } from '../ui.tsx';
+import { useSession } from '../App.tsx';
+import { ErrorBox, Empty, Field, Loading, fmtTime, useAction, useLoad } from '../ui.tsx';
 
 interface Health {
   generatedAt: string; uptimeSeconds: number; memoryRssMb: number;
@@ -15,10 +16,14 @@ interface ReqDetail {
   requestId: string; found: boolean;
   entries: { occurredAt: string; method: string; route: string; status: number; durationMs: number; errorCode: string | null }[];
   auditEvents: AuditEvent[];
+  auditEventsHidden: boolean;
   troubleshooting: { code?: string; classification: string; retryable: boolean; steps: string[] }[];
 }
 
+interface Account { id: string; email: string; displayName: string; status: string; platformRole: string | null; createdAt: string }
+
 export function AdminPage() {
+  const { user } = useSession();
   const health = useLoad(() => api<Health>('GET', '/admin/health'), []);
   const [filters, setFilters] = useState({ statusClass: '', route: '', requestId: '' });
   const [applied, setApplied] = useState(filters);
@@ -83,7 +88,48 @@ export function AdminPage() {
         <h2>Request detail</h2>
         {selected ? <RequestDetail id={selected} /> : <p className="muted small">Select a request to see its lifecycle, audit events and troubleshooting guidance.</p>}
       </section>
+      {user.platformRole === 'platform_admin' && <section className="bento-side glass"><h2>Account access</h2><AccountAccess /></section>}
     </div>
+  );
+}
+
+function AccountAccess() {
+  const [email, setEmail] = useState('');
+  const [reason, setReason] = useState('');
+  const [account, setAccount] = useState<Account | null>(null);
+  const { pending, error, run } = useAction();
+  async function find(e: FormEvent) {
+    e.preventDefault();
+    setAccount(null);
+    const r = await run(() => api<{ user: Account }>('POST', '/admin/users/lookup', { email }));
+    if (r) setAccount(r.user);
+  }
+  async function change(e: FormEvent) {
+    e.preventDefault();
+    const action = account!.status === 'active' ? 'suspend' : 'reinstate';
+    if (action === 'suspend' && !confirm(`Suspend ${account!.email}? They are signed out everywhere, cannot sign in, and the pending invitations they sent are withdrawn.`)) return;
+    const r = await run(() => api<{ user: Account }>('POST', `/admin/users/${account!.id}/${action}`, { reason }));
+    if (r) { setAccount(r.user); setReason(''); }
+  }
+  return (
+    <>
+      <form onSubmit={find}>
+        <Field label="Account email"><input type="email" required value={email} onChange={(e) => setEmail(e.target.value)} /></Field>
+        <button className="btn" disabled={pending}>Find account</button>
+      </form>
+      {account && (
+        <form onSubmit={change}>
+          <p>{account.displayName} <span className={`pill ${account.status === 'active' ? 'ok' : 'warn'}`}>{account.status}</span></p>
+          {account.platformRole ? <p className="muted small">This account has a platform role, which must be removed first.</p> : (
+            <>
+              <Field label="Reason (kept in the audit log)"><input required minLength={3} maxLength={500} value={reason} onChange={(e) => setReason(e.target.value)} /></Field>
+              <button className="btn" disabled={pending}>{account.status === 'active' ? 'Suspend account' : 'Reinstate account'}</button>
+            </>
+          )}
+        </form>
+      )}
+      <ErrorBox error={error} />
+    </>
   );
 }
 
@@ -108,7 +154,7 @@ function RequestDetail({ id }: { id: string }) {
         </div>
       ))}
       <h3>Audit events</h3>
-      {x.auditEvents.length === 0 ? <p className="muted">None recorded for this request.</p> : (
+      {x.auditEventsHidden ? <p className="muted">Visible to platform administrators only.</p> : x.auditEvents.length === 0 ? <p className="muted">None recorded for this request.</p> : (
         <ul>{x.auditEvents.map((e) => <li key={e.id}><code>{e.action}</code> · {e.outcome} · {e.actorEmail ?? 'anonymous'}</li>)}</ul>
       )}
     </div>

@@ -1,7 +1,8 @@
 import type { NextFunction, Request, Response } from 'express';
 import { randomUUID } from 'node:crypto';
-import { AppError } from '../lib/errors.ts';
-import { one, run } from '../db/database.ts';
+import { AppError, notFound } from '../lib/errors.ts';
+import { isDatabaseUnavailable } from '../store/index.ts';
+import { CallerChangedError } from '../store/types.ts';
 import type { Services } from '../lib/context.ts';
 import { sha256, nowIso } from '../lib/crypto.ts';
 import { isPlatformRole } from './roles.ts';
@@ -35,9 +36,14 @@ export function parseCookies(header: string | undefined): Record<string, string>
   return out;
 }
 
+const isApi = (req: Request) => /^\/api(\/|$)/i.test(req.path);
+
 /** Resolves the session from the HttpOnly cookie or a bearer token. Never throws for missing auth. */
-export function loadSession({ db }: Services) {
-  return (req: Request, _res: Response, next: NextFunction) => {
+export function loadSession({ store }: Services) {
+  return async (req: Request, _res: Response, next: NextFunction) => {
+    // The web app and health checks must be served even when the database is unreachable.
+    if (!isApi(req) || req.path.startsWith('/api/v1/health/')) return next();
+    try {
     const auth = req.get('authorization');
     let token: string | undefined;
     let via: 'cookie' | 'bearer' | null = null;
@@ -49,24 +55,24 @@ export function loadSession({ db }: Services) {
       via = token ? 'cookie' : null;
     }
     if (!token) return next();
-    const row = one<Record<string, string | null>>(
-      db,
-      `SELECT s.id AS sid, s.csrf_token, s.expires_at, s.revoked_at, u.id, u.email, u.display_name, u.platform_role, u.status
-       FROM sessions s JOIN users u ON u.id = s.user_id WHERE s.token_hash = ?`,
-      sha256(token),
-    );
-    if (!row || row.revoked_at || String(row.expires_at) <= nowIso() || row.status !== 'active') return next();
+    const found = await store.findSessionByTokenHash(sha256(token));
+    if (!found) return next();
+    const { session, user } = found;
+    if (session.revoked_at || session.expires_at <= nowIso() || user.status !== 'active') return next();
     req.ctx.user = {
-      id: String(row.id),
-      email: String(row.email),
-      displayName: String(row.display_name),
-      platformRole: isPlatformRole(row.platform_role) ? row.platform_role : null,
+      id: user.id,
+      email: user.email,
+      displayName: user.display_name,
+      platformRole: isPlatformRole(user.platform_role) ? user.platform_role : null,
     };
-    req.ctx.sessionId = String(row.sid);
-    req.ctx.csrfToken = String(row.csrf_token);
+    req.ctx.sessionId = session.id;
+    req.ctx.csrfToken = session.csrf_token;
     req.ctx.authVia = via;
-    run(db, 'UPDATE sessions SET last_seen_at = ? WHERE id = ?', nowIso(), row.sid);
+    await store.touchSession(session.id, nowIso());
     next();
+    } catch (err) {
+      next(err);
+    }
   };
 }
 
@@ -98,6 +104,8 @@ export function rateLimiter(limitPerMinute: number, bucket: string) {
     res.set('RateLimit-Limit', String(limitPerMinute));
     res.set('RateLimit-Remaining', String(Math.max(0, limitPerMinute - h.count)));
     if (h.count > limitPerMinute) {
+      // One request-log entry per client and minute shows the refusals; the rest add nothing.
+      if (h.count > limitPerMinute + 1) res.locals.skipRequestLog = true;
       res.set('Retry-After', String(Math.ceil((h.resetAt - now) / 1000)));
       return next(new AppError(429, 'RATE_LIMITED', 'Too many requests; retry later'));
     }
@@ -105,24 +113,60 @@ export function rateLimiter(limitPerMinute: number, bucket: string) {
   };
 }
 
-/** Persists one metadata row per request for admin troubleshooting. Bodies are never stored. */
-export function requestLog({ db, log }: Services) {
+const LOGGED_PATH_LENGTH = 300;
+const LOGGED_IP_LENGTH = 64;
+
+/**
+ * Persists metadata of API requests for admin troubleshooting. Bodies are never stored.
+ * Anyone can send requests, so what is saved is bounded: short fields, one entry per
+ * minute for a rate-limited client, and a maximum per minute for all clients together.
+ * So that nobody can keep the others out of the log, one client (an account, or an
+ * address without one) gets a tenth of that maximum, and requests without an account
+ * get half of it, except those that failed on the server. The console log still has every request.
+ */
+export function requestLog({ store, log, config }: Services) {
+  const max = config.requestLogPerMinute;
+  const maxPerClient = Math.max(1, Math.floor(max / 10));
+  const maxAnonymous = Math.ceil(max / 2);
+  let saved = 0;
+  let savedAnonymous = 0;
+  let reported = false;
+  let resetAt = 0;
+  const savedByClient = new Map<string, number>(); // no larger than `max`: only saved entries count
+  const withinLimit = (req: Request, status: number) => {
+    const now = Date.now();
+    if (resetAt <= now) {
+      saved = 0;
+      savedAnonymous = 0;
+      reported = false;
+      savedByClient.clear();
+      resetAt = now + 60_000;
+    }
+    const userId = req.ctx.user?.id;
+    const client = userId ? `user:${userId}` : `ip:${req.ctx.ip}`;
+    const byClient = savedByClient.get(client) ?? 0;
+    if (saved >= max || byClient >= maxPerClient || (!userId && status < 500 && savedAnonymous >= maxAnonymous)) {
+      if (!reported) log.error('request_log_limited', { perMinute: max, perClient: maxPerClient });
+      reported = true;
+      return false;
+    }
+    saved++;
+    if (!userId) savedAnonymous++;
+    savedByClient.set(client, byClient + 1);
+    return true;
+  };
   return (req: Request, res: Response, next: NextFunction) => {
     const start = process.hrtime.bigint();
+    const api = isApi(req);
     res.on('finish', () => {
       const durationMs = Number(process.hrtime.bigint() - start) / 1e6;
       const routePath = (res.locals.route as string | undefined) ?? '(unmatched)';
       const errorCode = (res.locals.errorCode as string | undefined) ?? null;
-      try {
-        run(
-          db,
-          'INSERT INTO request_log (request_id, occurred_at, method, route, path, status, duration_ms, user_id, error_code, ip) VALUES (?,?,?,?,?,?,?,?,?,?)',
-          req.ctx.requestId, nowIso(), req.method, routePath, req.path, res.statusCode, Math.round(durationMs * 100) / 100,
-          req.ctx.user?.id ?? null, errorCode, req.ctx.ip,
-        );
-      } catch (err) {
-        log.error('request_log_write_failed', { requestId: req.ctx.requestId, err: String(err) });
-      }
+      if (api && !res.locals.skipRequestLog && withinLimit(req, res.statusCode)) store.insertRequestLog({
+        request_id: req.ctx.requestId, occurred_at: nowIso(), method: req.method, route: routePath, path: req.path.slice(0, LOGGED_PATH_LENGTH),
+        status: res.statusCode, duration_ms: Math.round(durationMs * 100) / 100,
+        user_id: req.ctx.user?.id ?? null, error_code: errorCode, ip: req.ctx.ip.slice(0, LOGGED_IP_LENGTH),
+      }).catch((err) => log.error('request_log_write_failed', { requestId: req.ctx.requestId, err: String(err) }));
       log.info('request', {
         requestId: req.ctx.requestId, method: req.method, route: routePath, status: res.statusCode,
         durationMs: Math.round(durationMs), userId: req.ctx.user?.id, errorCode,
@@ -138,13 +182,17 @@ export function errorHandler({ log }: Services) {
   return (err: unknown, req: Request, res: Response, _next: NextFunction) => {
     let e: AppError;
     if (err instanceof AppError) e = err;
+    else if (err instanceof CallerChangedError) e = err.lostAccess ? notFound() : new AppError(409, 'VERSION_CONFLICT', 'Your role was changed; reload and retry');
     else if (isBodyParserError(err)) {
       e = err.type === 'entity.too.large'
         ? new AppError(413, 'PAYLOAD_TOO_LARGE', 'Request body too large')
         : new AppError(400, 'VALIDATION_FAILED', 'Malformed JSON body');
     } else {
       log.error('unhandled_error', { requestId: req.ctx?.requestId, err: err instanceof Error ? err.stack : String(err) });
-      e = new AppError(500, 'INTERNAL', 'Internal server error');
+      if (isDatabaseUnavailable(err)) {
+        res.set('Retry-After', '5');
+        e = new AppError(503, 'UNAVAILABLE', 'The service is temporarily unavailable; try again shortly');
+      } else e = new AppError(500, 'INTERNAL', 'Internal server error');
     }
     res.locals.errorCode = e.code;
     res.status(e.status).json({

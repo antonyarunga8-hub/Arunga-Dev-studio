@@ -2,6 +2,7 @@
 
 - Status: Accepted for local/test. Production choice: PROPOSED — requires owner approval.
 - Date: 2026-12-23
+- Update 2026-12-29: the owner chose MongoDB in a separate Atlas project (2026-12-23). Both databases are used through the `Store` interface; see `docs/MONGODB_MIGRATION.md`. No production database is in use yet.
 
 ## Context
 The blueprint suggests MongoDB/Mongoose "where suitable". The only MongoDB available is ArungaStudio's Atlas M0, which must not be shared or disrupted. Creating a new Atlas project, or any hosted database, is an external-account/cost decision. Docker is not installed, so a local MongoDB/Postgres container is unavailable.

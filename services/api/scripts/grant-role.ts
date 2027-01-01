@@ -1,8 +1,10 @@
 // Operator tool: grant or revoke a platform role directly in the database.
 // Usage: node scripts/grant-role.ts <email> <platform_admin|support_engineer|none>
-// Run on the host with DATABASE_PATH pointing at the production database.
+// Run with the same environment as the server (DATABASE_DRIVER plus DATABASE_PATH
+// or MONGODB_URI), e.g. from the host's shell or locally with the production
+// variables exported for that one command.
 import { loadConfig } from '../src/config.ts';
-import { openDatabase, one, run } from '../src/db/database.ts';
+import { createStore } from '../src/store/index.ts';
 import { newId, nowIso } from '../src/lib/crypto.ts';
 
 const [email, role] = process.argv.slice(2);
@@ -10,20 +12,21 @@ if (!email || !['platform_admin', 'support_engineer', 'none'].includes(role ?? '
   console.error('Usage: node scripts/grant-role.ts <email> <platform_admin|support_engineer|none>');
   process.exit(2);
 }
-const config = loadConfig();
-const db = openDatabase(config.databasePath);
-const user = one<{ id: string; platform_role: string | null }>(db, 'SELECT id, platform_role FROM users WHERE email = ?', email.toLowerCase());
-if (!user) {
-  console.error('No user with that email. They must register first.');
-  process.exit(1);
+const store = await createStore(loadConfig());
+try {
+  const user = await store.getUserByEmail(email.toLowerCase());
+  if (!user) {
+    console.error('No user with that email. They must register first.');
+    process.exitCode = 1;
+  } else {
+    const next = role === 'none' ? null : role;
+    await store.setPlatformRole(user.id, next, nowIso(), { audit: [{
+      id: newId(), occurred_at: nowIso(), actor_user_id: null, org_id: null, project_id: null, action: 'platform.role.change',
+      target_type: 'user', target_id: user.id, outcome: 'success', request_id: null, ip: 'cli',
+      metadata_json: JSON.stringify({ from: user.platform_role, to: next, via: 'grant-role script' }),
+    }] });
+    console.log(`Platform role for user ${user.id} set to ${next ?? 'none'} (${store.driver}).`);
+  }
+} finally {
+  await store.close();
 }
-const next = role === 'none' ? null : role;
-run(db, 'UPDATE users SET platform_role = ?, updated_at = ? WHERE id = ?', next, nowIso(), user.id);
-run(
-  db,
-  `INSERT INTO audit_events (id, occurred_at, actor_user_id, org_id, project_id, action, target_type, target_id, outcome, request_id, ip, metadata_json)
-   VALUES (?, ?, NULL, NULL, NULL, 'platform.role.change', 'user', ?, 'success', NULL, 'cli', ?)`,
-  newId(), nowIso(), user.id, JSON.stringify({ from: user.platform_role, to: next, via: 'grant-role script' }),
-);
-console.log(`Platform role for user ${user.id} set to ${next ?? 'none'}.`);
-db.close();

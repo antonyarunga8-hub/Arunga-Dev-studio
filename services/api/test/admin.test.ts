@@ -4,7 +4,7 @@ import request from 'supertest';
 import { createOrg, makeApp, signUp } from './helpers.ts';
 
 test('health endpoints report liveness and readiness', async () => {
-  const { app } = makeApp();
+  const { app } = await makeApp();
   assert.equal((await request(app).get('/api/v1/health/live')).body.status, 'ok');
   const ready = await request(app).get('/api/v1/health/ready');
   assert.equal(ready.body.status, 'ready');
@@ -12,7 +12,7 @@ test('health endpoints report liveness and readiness', async () => {
 });
 
 test('admin endpoints are restricted to platform roles', async () => {
-  const { app } = makeApp();
+  const { app } = await makeApp();
   const user = await signUp(app);
   assert.equal((await user.agent.get('/api/v1/admin/health')).status, 403);
   assert.equal((await user.agent.get('/api/v1/admin/requests')).status, 403);
@@ -20,7 +20,7 @@ test('admin endpoints are restricted to platform roles', async () => {
 });
 
 test('admin can trace a failed request end-to-end by request ID without seeing secrets', async () => {
-  const { app } = makeApp();
+  const { app } = await makeApp();
   const admin = await signUp(app, 'admin@arunga.test');
   const victim = await signUp(app);
   const org = await createOrg(admin);
@@ -52,7 +52,7 @@ test('admin can trace a failed request end-to-end by request ID without seeing s
 });
 
 test('OpenAPI document lists implemented routes with auth, permission and audit metadata', async () => {
-  const { app } = makeApp();
+  const { app } = await makeApp();
   const doc = (await request(app).get('/api/v1/openapi.json')).body;
   assert.equal(doc.openapi, '3.1.0');
   const create = doc.paths['/api/v1/projects'].post;
@@ -65,14 +65,14 @@ test('OpenAPI document lists implemented routes with auth, permission and audit 
 });
 
 test('unknown routes return the standard error envelope', async () => {
-  const { app } = makeApp();
+  const { app } = await makeApp();
   const res = await request(app).get('/api/v1/nope');
   assert.equal(res.status, 404);
   assert.equal(res.body.error.code, 'NOT_FOUND');
 });
 
 test('security headers are set', async () => {
-  const { app } = makeApp();
+  const { app } = await makeApp();
   const res = await request(app).get('/api/v1/health/live');
   assert.equal(res.headers['x-powered-by'], undefined);
   assert.ok(res.headers['content-security-policy']);

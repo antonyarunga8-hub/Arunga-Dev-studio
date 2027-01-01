@@ -1,20 +1,43 @@
-import { useCallback, useEffect, useState } from 'react';
+import { Component, useCallback, useEffect, useRef, useState } from 'react';
 import type { ReactNode } from 'react';
 import { ApiError } from './api.ts';
 
-/** Loads data and exposes loading / error / data states explicitly. */
+/**
+ * Loads data and exposes loading / error / data states explicitly. Results always
+ * belong to the current `deps`: older data is not shown and late answers are ignored.
+ */
 export function useLoad<T>(fn: () => Promise<T>, deps: unknown[]) {
-  const [state, setState] = useState<{ loading: boolean; error: ApiError | null; data: T | null }>({ loading: true, error: null, data: null });
+  const key = JSON.stringify(deps);
+  const latest = useRef(0);
+  const [state, setState] = useState<{ key: string; loading: boolean; error: ApiError | null; data: T | null }>({ key, loading: true, error: null, data: null });
   const reload = useCallback(() => {
-    setState((s) => ({ ...s, loading: true, error: null }));
+    const call = ++latest.current;
+    const settle = (next: { error: ApiError | null; data: T | null }) => { if (call === latest.current) setState({ key, loading: false, ...next }); };
+    setState((s) => ({ key, loading: true, error: null, data: s.key === key ? s.data : null }));
     fn().then(
-      (data) => setState({ loading: false, error: null, data }),
-      (error) => setState({ loading: false, error: error instanceof ApiError ? error : new ApiError(0, { code: 'UNKNOWN', message: String(error) }), data: null }),
+      (data) => settle({ error: null, data }),
+      (error) => settle({ error: error instanceof ApiError ? error : new ApiError(0, { code: 'UNKNOWN', message: String(error) }), data: null }),
     );
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, deps);
+  }, [key]);
   useEffect(() => { reload(); }, [reload]);
-  return { ...state, reload };
+  return { ...(state.key === key ? state : { loading: true, error: null, data: null }), reload };
+}
+
+/** Shows a message instead of a blank page when rendering fails. */
+export class ErrorBoundary extends Component<{ children: ReactNode }, { failed: boolean }> {
+  state = { failed: false };
+  static getDerivedStateFromError() { return { failed: true }; }
+  render() {
+    if (!this.state.failed) return this.props.children;
+    return (
+      <div className="center-screen">
+        <div className="alert alert-error" role="alert"><strong>Something went wrong on this page.</strong>
+          <div className="small">Your saved work is not affected.</div>
+          <button className="btn" onClick={() => location.assign('/')}>Go to the start page</button></div>
+      </div>
+    );
+  }
 }
 
 export function ErrorBox({ error, onRetry }: { error: ApiError | null; onRetry?: () => void }) {

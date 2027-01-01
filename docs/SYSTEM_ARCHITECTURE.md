@@ -33,12 +33,12 @@ flowchart LR
 
 ## Request lifecycle
 1. `requestContext` assigns/accepts `X-Request-Id`.
-2. `helmet` sets security headers. `requestLog` registers a finish hook that stores method, matched route, status, duration, user and error code (never bodies).
+2. `helmet` sets security headers. `requestLog` registers a finish hook that stores method, matched route, status, duration, user and error code of API requests (never bodies). What it stores is limited, because anyone can send requests.
 3. Rate limiters (general, then auth-specific paths).
 4. JSON body parser (100 kB limit) → `originGuard` (state-changing requests from non-allow-listed origins rejected) → `loadSession` (cookie or bearer; hashed token lookup).
-5. Route wrapper (`lib/route.ts`): auth mode, CSRF for cookie sessions, Zod validation of body/query, optional idempotency replay.
-6. Handler: resolves resource access via `modules/access.ts`, performs the change (transaction where multi-row), writes audit events and notifications.
-7. `errorHandler` produces `{ error: { code, message, requestId, details? } }`.
+5. Route wrapper (`lib/route.ts`): auth mode, CSRF for cookie sessions, Zod validation of body/query, optional idempotency (the key is claimed before the handler runs; the handler saves its answer with its change, using `replayOf`).
+6. Handler: resolves resource access via `modules/access.ts`, performs the change. Its audit events and notifications are saved in the same transaction (`Effects` in `store/types.ts`).
+7. `errorHandler` produces `{ error: { code, message, requestId, details? } }`. Database outages become 503 `UNAVAILABLE`.
 
 ## Module boundaries (blueprint §15 mapping)
 
