@@ -175,6 +175,7 @@ export function adminRouter(s: Services): Router {
         if (user.id === req.ctx.user!.id) throw conflict('You cannot change the status of your own account');
         if (user.platform_role) throw conflict('Remove the platform role first (grant-role script)');
         const changed = await db.setUserStatus(user.id, from, to, nowIso(), {
+          by: { userId: req.ctx.user!.id, platformRole: 'platform_admin' },
           audit: [auditRow(req, { action: `admin.user.${action}`, targetType: 'user', targetId: user.id, metadata: { reason: body.reason } })],
         });
         if (!changed) throw conflict(`This account is not ${from}`);

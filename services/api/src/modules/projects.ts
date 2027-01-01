@@ -46,7 +46,7 @@ export function projectsRouter(s: Services): Router {
       description: z.string().trim().max(2000).default(''),
     }).strict(),
     handler: async (req, res, { body }) => {
-      await requireOrg(db, req, body.orgId, 'project.create');
+      const a = await requireOrg(db, req, body.orgId, 'project.create');
       const slug = body.slug ?? slugify(body.name);
       if (await db.projectSlugExists(body.orgId, slug)) {
         throw conflict('A project with this slug already exists in the organization', { field: 'slug' });
@@ -61,6 +61,7 @@ export function projectsRouter(s: Services): Router {
       let created: boolean;
       try {
         created = await db.createProjectWithOwner(project, req.ctx.user!.id, now, {
+          by: a.by,
           replay: replayOf(res, 201, payload),
           audit: [auditRow(req, { action: 'project.create', orgId: body.orgId, projectId: id, targetType: 'project', targetId: id, metadata: { name: body.name, slug } })],
         });
@@ -94,6 +95,7 @@ export function projectsRouter(s: Services): Router {
       const a = await requireProject(db, req, String(req.params.projectId), 'project.update');
       if (a.project.status === 'archived') throw conflict('Archived projects are read-only; unarchive first');
       const changed = await db.updateProject(a.project.id, body.name ?? a.project.name, body.description ?? a.project.description, body.version, nowIso(), {
+        by: a.by,
         audit: [auditRow(req, { action: 'project.update', orgId: a.project.org_id, projectId: a.project.id, targetType: 'project', targetId: a.project.id, metadata: { fields: Object.keys(body).filter((k) => k !== 'version') } })],
       });
       if (!changed) throw new AppError(409, 'VERSION_CONFLICT', 'Project was modified by someone else; reload and retry');
@@ -108,6 +110,7 @@ export function projectsRouter(s: Services): Router {
       handler: async (req, res) => {
         const a = await requireProject(db, req, String(req.params.projectId), 'project.archive');
         await db.setProjectStatus(a.project.id, status, nowIso(), {
+          by: a.by,
           audit: [auditRow(req, { action: `project.${action}`, orgId: a.project.org_id, projectId: a.project.id, targetType: 'project', targetId: a.project.id })],
         });
         res.json({ project: projectJson((await db.getProject(a.project.id))!, { myRole: a.projectRole }) });
@@ -140,6 +143,7 @@ export function projectsRouter(s: Services): Router {
       let added: boolean;
       try {
         added = await db.addProjectMember(orgId, a.project.id, body.userId, body.role, nowIso(), {
+          by: a.by,
           audit: [auditRow(req, { action: 'project.member.add', orgId, projectId: a.project.id, targetType: 'user', targetId: body.userId, metadata: { role: body.role } })],
           notify: [notificationRow(body.userId, { kind: 'project.member_added', title: `You were added to ${a.project.name} as ${body.role}`, orgId, projectId: a.project.id })],
         });
@@ -164,6 +168,7 @@ export function projectsRouter(s: Services): Router {
       const callerIsOwner = a.projectRole === 'owner' || a.orgRole === 'owner';
       if ((body.role === 'owner' || curRole === 'owner') && !callerIsOwner) throw forbidden('project.owner');
       assertMembershipChanged(await db.setProjectMemberRole(a.project.id, targetId, curRole, body.role, {
+        by: a.by,
         audit: [auditRow(req, { action: 'project.member.role_change', orgId: a.project.org_id, projectId: a.project.id, targetType: 'user', targetId, metadata: { from: curRole, to: body.role } })],
       }), 'A project');
       res.json({ userId: targetId, role: body.role });
@@ -182,6 +187,7 @@ export function projectsRouter(s: Services): Router {
       if (!curRole) throw notFound('Project member');
       if (curRole === 'owner' && !isSelf && a.projectRole !== 'owner' && a.orgRole !== 'owner') throw forbidden('project.owner');
       assertMembershipChanged(await db.removeProjectMember(projectId, targetId, curRole, {
+        by: a.by,
         audit: [auditRow(req, { action: 'project.member.remove', orgId: a.project.org_id, projectId, targetType: 'user', targetId, metadata: { self: isSelf } })],
       }), 'A project');
       res.status(204).end();

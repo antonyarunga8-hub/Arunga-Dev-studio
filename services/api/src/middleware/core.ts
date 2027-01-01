@@ -1,7 +1,8 @@
 import type { NextFunction, Request, Response } from 'express';
 import { randomUUID } from 'node:crypto';
-import { AppError } from '../lib/errors.ts';
+import { AppError, notFound } from '../lib/errors.ts';
 import { isDatabaseUnavailable } from '../store/index.ts';
+import { CallerChangedError } from '../store/types.ts';
 import type { Services } from '../lib/context.ts';
 import { sha256, nowIso } from '../lib/crypto.ts';
 import { isPlatformRole } from './roles.ts';
@@ -159,6 +160,7 @@ export function errorHandler({ log }: Services) {
   return (err: unknown, req: Request, res: Response, _next: NextFunction) => {
     let e: AppError;
     if (err instanceof AppError) e = err;
+    else if (err instanceof CallerChangedError) e = err.lostAccess ? notFound() : new AppError(409, 'VERSION_CONFLICT', 'Your role was changed; reload and retry');
     else if (isBodyParserError(err)) {
       e = err.type === 'entity.too.large'
         ? new AppError(413, 'PAYLOAD_TOO_LARGE', 'Request body too large')

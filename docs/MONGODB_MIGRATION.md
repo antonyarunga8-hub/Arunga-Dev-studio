@@ -44,6 +44,7 @@ Every collection is created with a `$jsonSchema` validator (`validationLevel: st
 | Change or remove a member (expected role + last-owner rule; org removal also drops project memberships, revokes invitations, and refuses or transfers projects only that person owned) | transaction | transaction; when an owner is lost it also increments `_lock` on the organization or project, so concurrent changes conflict and retry. `_lock` is internal and never returned |
 | Add to a project, create a project, or send an invitation (only while the person is in the organization) | check and write in a transaction | transaction that also increments `_lock` on the membership, so a concurrent removal conflicts |
 | Audit events and notifications | same transaction as the change | same transaction as the change |
+| Every change that depends on a role (`Effects.by`: the caller is active and still has the roles that allowed it) | checked first in the same transaction | the same, incrementing `_lock` on the account and memberships it checks, so a concurrent suspension, removal or role change conflicts |
 | Accept invitation (only while pending and unexpired; no role changes for existing members) | conditional `UPDATE`, then `INSERT OR IGNORE`, in a transaction | conditional update, then `upsert` with `$setOnInsert`, in a transaction |
 | Change password + revoke other sessions | transaction | transaction |
 | Optimistic concurrency (`version`) | `UPDATE … WHERE version = ?` | `updateOne({_id, version})` + `$inc` |
@@ -72,13 +73,14 @@ Every collection is created with a `$jsonSchema` validator (`validationLevel: st
 | Check | Result |
 |---|---|
 | Type-check | clean |
-| API suite on SQLite (`npm test -w @arunga/api`) | 94 passed, 0 failed, 4 skipped (MongoDB-only tests), 2026-12-31, including all Phase 1D fixes |
+| API suite on SQLite (`npm test -w @arunga/api`) | 98 passed, 0 failed, 4 skipped (MongoDB-only tests), 2027-01-01, including all Phase 1D fixes |
 | Phase 1C changes on MongoDB | passed **file by file**, 2026-12-30: all 11 files, 3 of them after a rerun (see below). An uninterrupted full run followed (see below). The 55-test run in the next row is for the code before Phase 1C |
 | API suite on MongoDB (`npm run test:mongodb -w @arunga/api`) | 55 passed, 0 failed, 0 skipped, in one 25.6-minute run on 2026-12-29 (code committed as `e84bd26`). Atlas M0, MongoDB 8.0, database `arunga_dev_studio_test`; the database was empty afterwards |
 | Uninterrupted full run including Phase 1C | 84 passed, 0 failed, 0 skipped, in one 34-minute run on 2026-12-30 (commit `7f7ba77`, driver 6.22.0) |
 | Driver 7.10.1 and request-log limits (after `7f7ba77`) | 88 passed, 0 failed, 0 skipped, in one uninterrupted 33-minute run on 2026-12-30 |
 | Idempotency and session fixes (after `3760b0e`) | 94 passed, 0 failed, 0 skipped, in one complete 37-minute run on 2026-12-31, during which the test computer slept for 7 seconds. A run the day before was cut off when the test computer slept (83 passed; the other 11 lost their connection) |
 | Invitation, suspension and startup fixes (`db9064f`) | All 98 tests passed on MongoDB, but not in one run. The full run on 2026-12-31 failed: 78 passed and 20 failed on an unstable connection (17 could not connect, 1 timed out, 1 failed right after it, and 1 was a request-log test that waited too briefly). After that test was fixed, all 20 passed on a stable connection, 2027-01-01. The app code was the same in both |
+| Role recheck in every change (after `08a0b3e`) | 38 related tests passed on MongoDB, 2027-01-01. The full suite has not been run since this fix |
 | Migration rules: dry run, refusal, resume (`test/migration-safety.test.ts`) | passed on MongoDB in the same run; also passes with an in-memory SQLite stand-in as the target |
 | Migration test (`test/migration.test.ts`, MongoDB-only) | passed on MongoDB in the same run, using generated test data |
 

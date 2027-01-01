@@ -3,9 +3,9 @@
 // apart from normal application writes.
 import { all, one, openDatabase, run, tx } from '../db/database.ts';
 import type { Db } from '../db/database.ts';
-import { ClaimLostError, DuplicateKeyError, KEYS, REQUEST_LOG_MAX_ROWS, TABLES, retentionCutoff } from './types.ts';
+import { CallerChangedError, ClaimLostError, DuplicateKeyError, KEYS, REQUEST_LOG_MAX_ROWS, TABLES, retentionCutoff } from './types.ts';
 import type {
-  AuditFilter, AuditRow, Effects, IdempotencyRow, InvitationResult, InvitationRow, MembershipChange, MemberView, NotificationRow, OrgRemoval, OrgRow, ProjectRow,
+  AuditFilter, AuditRow, Caller, Effects, IdempotencyRow, InvitationRow, MembershipChange, MemberView, NotificationRow, OrgRemoval, OrgRow, ProjectRow,
   RequestLogFilter, RequestLogRow, Row, SessionRow, Store, TableName, UserRow,
 } from './types.ts';
 
@@ -39,10 +39,22 @@ export class SqliteStore implements Store {
   /** Runs `fn` in one transaction and, if `made` says it changed something, saves its effects with it. */
   private change<T>(fn: () => T, fx?: Effects, made: (result: T) => boolean = () => true): Promise<T> {
     return wrap(() => tx(this.db, () => {
+      this.checkCaller(fx?.by);
       const result = fn();
       if (made(result)) this.apply(fx);
       return result;
     }));
+  }
+  private checkCaller(by?: Caller) {
+    if (!by) return;
+    const user = one<{ status: string; platform_role: string | null }>(this.db, 'SELECT status, platform_role FROM users WHERE id = ?', by.userId);
+    if (user?.status !== 'active') throw new CallerChangedError(true);
+    if (by.platformRole && user.platform_role !== by.platformRole) throw new CallerChangedError(false);
+    if (by.org) {
+      const role = one<{ role: string }>(this.db, 'SELECT role FROM org_members WHERE org_id = ? AND user_id = ?', by.org.id, by.userId)?.role;
+      if (role !== by.org.role) throw new CallerChangedError(!role);
+    }
+    if (by.project && !one(this.db, 'SELECT 1 FROM project_members WHERE project_id = ? AND user_id = ? AND role = ?', by.project.id, by.userId, by.project.role)) throw new CallerChangedError(false);
   }
   private apply(fx?: Effects) {
     if (fx?.session) insert(this.db, 'sessions', { ...fx.session });
@@ -159,9 +171,10 @@ export class SqliteStore implements Store {
       run(this.db, 'UPDATE org_members SET role = ? WHERE org_id = ? AND user_id = ?', role, orgId, userId);
     }, fx);
   }
-  removeOrgMember(orgId: string, userId: string, expectedRole: string, opts: { now: string; transferTo?: string }, fx?: (removal: OrgRemoval) => Effects) {
+  removeOrgMember(orgId: string, userId: string, expectedRole: string, opts: { now: string; transferTo?: string; by?: Caller }, fx?: (removal: OrgRemoval) => Effects) {
     const refused = (result: OrgRemoval['result'], projects: OrgRemoval['projects'] = []): OrgRemoval => ({ result, projects, revokedInvitations: 0 });
     return wrap(() => tx(this.db, () => {
+      this.checkCaller(opts.by);
       const roleOf = (id: string) => one<{ role: string }>(this.db, 'SELECT role FROM org_members WHERE org_id = ? AND user_id = ?', orgId, id)?.role;
       if (roleOf(userId) !== expectedRole) return refused('stale');
       if (expectedRole === 'owner' && Number(one<{ c: number }>(this.db, "SELECT COUNT(*) AS c FROM org_members WHERE org_id = ? AND role = 'owner'", orgId)!.c) <= 1) return refused('last_owner');
@@ -191,15 +204,12 @@ export class SqliteStore implements Store {
   }
 
   // ---- invitations
-  insertInvitation(i: InvitationRow, inviterRole: string, fx?: Effects) {
-    return this.change<InvitationResult>(() => {
-      const inviter = one<{ role: string }>(this.db, "SELECT m.role FROM org_members m JOIN users u ON u.id = m.user_id WHERE m.org_id = ? AND m.user_id = ? AND u.status = 'active'", i.org_id, i.invited_by);
-      if (!inviter) return 'inviter_left';
-      if (inviter.role !== inviterRole) return 'stale';
-      if (one(this.db, "SELECT 1 FROM invitations WHERE org_id = ? AND email = ? AND project_id IS ? AND status = 'pending' AND expires_at > ?", i.org_id, i.email, i.project_id, i.created_at)) return 'duplicate';
+  insertInvitation(i: InvitationRow, fx?: Effects) {
+    return this.change(() => {
+      if (one(this.db, "SELECT 1 FROM invitations WHERE org_id = ? AND email = ? AND project_id IS ? AND status = 'pending' AND expires_at > ?", i.org_id, i.email, i.project_id, i.created_at)) return false;
       insert(this.db, 'invitations', { ...i });
-      return 'ok';
-    }, fx, (r) => r === 'ok');
+      return true;
+    }, fx, Boolean);
   }
   getInvitation(id: string) { return wrap(() => one<InvitationRow>(this.db, 'SELECT * FROM invitations WHERE id = ?', id) ?? null); }
   getInvitationByTokenHash(hash: string) { return wrap(() => one<InvitationRow>(this.db, 'SELECT * FROM invitations WHERE token_hash = ?', hash) ?? null); }

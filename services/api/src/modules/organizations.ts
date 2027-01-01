@@ -90,6 +90,7 @@ export function organizationsRouter(s: Services): Router {
     handler: async (req, res, { body }) => {
       const a = await requireOrg(db, req, String(req.params.orgId), 'org.update');
       const changed = await db.updateOrgName(a.org.id, body.name, body.version, nowIso(), {
+        by: a.by,
         audit: [auditRow(req, { action: 'org.update', orgId: a.org.id, targetType: 'organization', targetId: a.org.id, metadata: { name: body.name } })],
       });
       if (!changed) throw new AppError(409, 'VERSION_CONFLICT', 'Organization was modified by someone else; reload and retry');
@@ -118,6 +119,7 @@ export function organizationsRouter(s: Services): Router {
       if (!targetRole) throw notFound('Member');
       if ((body.role === 'owner' || targetRole === 'owner') && a.role !== 'owner') throw forbidden('org.owner');
       assertMembershipChanged(await db.setOrgMemberRole(a.org.id, targetId, targetRole, body.role, {
+        by: a.by,
         audit: [auditRow(req, { action: 'org.member.role_change', orgId: a.org.id, targetType: 'user', targetId, metadata: { from: targetRole, to: body.role } })],
         notify: [notificationRow(targetId, { kind: 'org.role_changed', title: `Your role in ${a.org.name} is now ${body.role}`, orgId: a.org.id })],
       }), 'An organization');
@@ -143,7 +145,7 @@ export function organizationsRouter(s: Services): Router {
       if (transfer && isSelf) throw invalid('Transfer ownership on each project before leaving the organization');
       if (transfer && a.role !== 'owner') throw forbidden('org.owner');
       const me = req.ctx.user!.id;
-      const removal = await db.removeOrgMember(orgId, targetId, targetRole, { now: nowIso(), transferTo: transfer ? me : undefined }, (done) => ({
+      const removal = await db.removeOrgMember(orgId, targetId, targetRole, { now: nowIso(), transferTo: transfer ? me : undefined, by: a.by }, (done) => ({
         audit: [
           auditRow(req, { action: 'org.member.remove', orgId, targetType: 'user', targetId, metadata: { self: isSelf, revokedInvitations: done.revokedInvitations } }),
           ...done.projects.map((p) => auditRow(req, {
@@ -177,9 +179,11 @@ export function organizationsRouter(s: Services): Router {
       const orgId = a.org.id;
       if (body.orgRole === 'admin' && a.role !== 'owner') throw forbidden('org.owner');
       if (!!body.projectId !== !!body.projectRole) throw invalid('projectId and projectRole must be provided together');
+      let by = a.by;
       if (body.projectId) {
         const p = await requireProject(db, req, body.projectId, 'project.invite');
         if (p.project.org_id !== orgId) throw notFound('Project');
+        by = { ...p.by, ...a.by };
       }
       const existingMember = await db.isEmailOrgMember(orgId, body.email);
       if (existingMember && !body.projectId) throw conflict('That person is already a member of this organization');
@@ -198,7 +202,8 @@ export function organizationsRouter(s: Services): Router {
         acceptToken: token,
         delivery: 'manual', // No email provider configured; share the token/link yourself.
       };
-      const created = await db.insertInvitation(invitation, a.role, {
+      const created = await db.insertInvitation(invitation, {
+        by,
         replay: replayOf(res, 201, payload),
         audit: [auditRow(req, { action: 'invitation.create', orgId, projectId: body.projectId, targetType: 'invitation', targetId: id, metadata: { email: body.email, orgRole: body.orgRole, projectRole: body.projectRole } })],
         notify: invitee ? [notificationRow(invitee.id, {
@@ -206,9 +211,7 @@ export function organizationsRouter(s: Services): Router {
           body: `Role: ${body.orgRole}${body.projectRole ? `, project role: ${body.projectRole}` : ''}`, orgId,
         })] : [],
       });
-      if (created === 'duplicate') throw conflict('A pending invitation already exists for this email');
-      if (created === 'inviter_left') throw notFound('Organization');
-      if (created === 'stale') throw new AppError(409, 'VERSION_CONFLICT', 'Your role in this organization was changed; reload and retry');
+      if (!created) throw conflict('A pending invitation already exists for this email');
       res.status(201).json(payload);
     },
   });
@@ -228,6 +231,7 @@ export function organizationsRouter(s: Services): Router {
     handler: async (req, res) => {
       const a = await requireOrg(db, req, String(req.params.orgId), 'org.invite');
       const revoked = await db.revokePendingInvitation(String(req.params.invitationId), a.org.id, {
+        by: a.by,
         audit: [auditRow(req, { action: 'invitation.revoke', orgId: a.org.id, targetType: 'invitation', targetId: String(req.params.invitationId) })],
       });
       if (!revoked) throw notFound('Pending invitation');

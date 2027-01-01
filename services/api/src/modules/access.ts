@@ -4,7 +4,7 @@
 import type { Request } from 'express';
 import { orgPermissions, projectPermissions, isOrgRole, isProjectRole } from '@arunga/permissions';
 import type { OrgRole, Permission, ProjectRole } from '@arunga/permissions';
-import type { OrgRow, ProjectRow, Store } from '../store/types.ts';
+import type { Caller, OrgRow, ProjectRow, Store } from '../store/types.ts';
 import { AppError, forbidden, notFound } from '../lib/errors.ts';
 import { audit } from './audit.ts';
 
@@ -27,6 +27,8 @@ export interface OrgAccess {
   org: OrgRow;
   role: OrgRole;
   perms: Set<Permission>;
+  /** For the `by` effect of every change this access allows. */
+  by: Caller;
 }
 
 export async function requireOrg(store: Store, req: Request, orgId: string, perm: Permission): Promise<OrgAccess> {
@@ -39,7 +41,7 @@ export async function requireOrg(store: Store, req: Request, orgId: string, perm
     await audit(store, req, { action: 'authz.denied', outcome: 'denied', orgId, targetType: 'organization', targetId: orgId, metadata: { permission: perm } });
     throw forbidden(perm);
   }
-  return { org, role, perms };
+  return { org, role, perms, by: { userId, org: { id: orgId, role } } };
 }
 
 export interface ProjectAccess {
@@ -47,6 +49,8 @@ export interface ProjectAccess {
   orgRole: OrgRole | null;
   projectRole: ProjectRole | null;
   perms: Set<Permission>;
+  /** For the `by` effect of every change this access allows. */
+  by: Caller;
 }
 
 export async function projectAccess(store: Store, req: Request, projectId: string): Promise<ProjectAccess> {
@@ -58,7 +62,12 @@ export async function projectAccess(store: Store, req: Request, projectId: strin
   const projectRole = orgRole ? await projectRoleOf(store, projectId, userId) : null;
   const perms = projectPermissions(orgRole, projectRole);
   if (perms.size === 0) throw notFound('Project');
-  return { project, orgRole, projectRole, perms };
+  const by: Caller = {
+    userId,
+    ...(orgRole ? { org: { id: project.org_id, role: orgRole } } : {}),
+    ...(projectRole ? { project: { id: projectId, role: projectRole } } : {}),
+  };
+  return { project, orgRole, projectRole, perms, by };
 }
 
 export async function requireProject(store: Store, req: Request, projectId: string, perm: Permission): Promise<ProjectAccess> {

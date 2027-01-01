@@ -546,6 +546,114 @@ test('1D-5: an invitation cannot be sent by someone suspended while the request 
   assert.equal((await store.debugFind('invitations', { email: 'late@arunga.test' })).length, 0);
 });
 
+/**
+ * Signs `user` in to an app over the same store that runs `before` once the request has passed its
+ * permission check, just before it saves. Each request is expected to be refused and to change nothing.
+ */
+async function refusedWhen(made: { store: Store; config: Config }, user: TestUser, before: () => Promise<unknown>) {
+  const { store, config } = made;
+  const writes = ['updateOrgName', 'setOrgMemberRole', 'removeOrgMember', 'insertInvitation', 'revokePendingInvitation', 'createProjectWithOwner', 'updateProject', 'setProjectStatus', 'addProjectMember', 'setProjectMemberRole', 'removeProjectMember', 'setUserStatus'] as const;
+  let reached = '';
+  const app = createApp(withOverrides(store, Object.fromEntries(writes.map((m) => [m, async (...args: never[]) => {
+    reached = m;
+    await before();
+    return (store[m] as (...a: never[]) => unknown).apply(store, args);
+  }]))), config).app;
+  const login = await request(app).post('/api/v1/auth/login').send({ email: user.email, password: OLD, client: 'mobile' });
+  const state = async () => JSON.stringify(await Promise.all((['organizations', 'org_members', 'projects', 'project_members', 'invitations', 'notifications', 'audit_events'] as const).map((t) => store.debugFind(t))));
+  return async (write: (typeof writes)[number], method: 'post' | 'patch' | 'delete', path: string, body: object, expected: [number, string], restore: () => Promise<unknown>) => {
+    const saved = await state();
+    const res = await request(app)[method](`/api/v1${path}`).set('Authorization', `Bearer ${login.body.accessToken}`).send(body);
+    await restore();
+    assert.equal(reached, write, `${method} ${path} ${JSON.stringify(res.body)}`);
+    assert.deepEqual([res.status, res.body.error?.code], expected, write);
+    assert.equal(await state(), saved, `${write} changed something`);
+  };
+}
+const STALE: [number, string] = [409, 'VERSION_CONFLICT'];
+
+test('1D-7: nothing is changed by someone whose organization role was changed while the request was running', async () => {
+  const made = await makeApp();
+  const { app, store } = made;
+  const owner = await signUp(app);
+  const org = await createOrg(owner);
+  const project = await createProject(owner, org.id);
+  const admin = await addOrgMember(app, owner, org.id, 'admin');
+  const member = await addOrgMember(app, owner, org.id, 'member', { id: project.id, role: 'developer' });
+  const other = await addOrgMember(app, owner, org.id);
+  const inv = await post(owner, `/organizations/${org.id}/invitations`, { email: 'pending@arunga.test' });
+  const O = `/organizations/${org.id}`;
+  const P = `/projects/${project.id}`;
+  const refused = await refusedWhen(made, admin, () => store.setOrgMemberRole(org.id, admin.id, 'admin', 'viewer'));
+  const restore = () => store.setOrgMemberRole(org.id, admin.id, 'viewer', 'admin');
+  await refused('updateOrgName', 'patch', O, { name: 'Renamed', version: 1 }, STALE, restore);
+  await refused('setOrgMemberRole', 'patch', `${O}/members/${other.id}`, { role: 'admin' }, STALE, restore);
+  await refused('removeOrgMember', 'delete', `${O}/members/${other.id}`, {}, STALE, restore);
+  await refused('insertInvitation', 'post', `${O}/invitations`, { email: 'late@arunga.test' }, STALE, restore);
+  await refused('revokePendingInvitation', 'post', `${O}/invitations/${inv.body.invitation.id}/revoke`, {}, STALE, restore);
+  await refused('createProjectWithOwner', 'post', '/projects', { orgId: org.id, name: 'Late project' }, STALE, restore);
+  await refused('updateProject', 'patch', P, { name: 'Renamed', version: 1 }, STALE, restore);
+  await refused('setProjectStatus', 'post', `${P}/archive`, {}, STALE, restore);
+  await refused('addProjectMember', 'post', `${P}/members`, { userId: other.id, role: 'developer' }, STALE, restore);
+  await refused('setProjectMemberRole', 'patch', `${P}/members/${member.id}`, { role: 'lead' }, STALE, restore);
+  await refused('removeProjectMember', 'delete', `${P}/members/${member.id}`, {}, STALE, restore);
+});
+
+test('1D-7: nothing is changed by someone whose project role was changed while the request was running', async () => {
+  const made = await makeApp();
+  const { app, store } = made;
+  const owner = await signUp(app);
+  const org = await createOrg(owner);
+  const project = await createProject(owner, org.id);
+  const lead = await addOrgMember(app, owner, org.id, 'member', { id: project.id, role: 'lead' });
+  const member = await addOrgMember(app, owner, org.id, 'member', { id: project.id, role: 'developer' });
+  const other = await addOrgMember(app, owner, org.id);
+  const P = `/projects/${project.id}`;
+  const refused = await refusedWhen(made, lead, () => store.setProjectMemberRole(project.id, lead.id, 'lead', 'developer'));
+  const restore = () => store.setProjectMemberRole(project.id, lead.id, 'developer', 'lead');
+  await refused('updateProject', 'patch', P, { name: 'Renamed', version: 1 }, STALE, restore);
+  await refused('setProjectStatus', 'post', `${P}/archive`, {}, STALE, restore);
+  await refused('addProjectMember', 'post', `${P}/members`, { userId: other.id, role: 'developer' }, STALE, restore);
+  await refused('setProjectMemberRole', 'patch', `${P}/members/${member.id}`, { role: 'reviewer' }, STALE, restore);
+  await refused('removeProjectMember', 'delete', `${P}/members/${member.id}`, {}, STALE, restore);
+});
+
+test('1D-7: nothing is changed by someone removed, suspended or stripped of a platform role while the request was running', async () => {
+  const made = await platformUsers();
+  const { app, store, admin } = made;
+  const owner = await signUp(app);
+  const org = await createOrg(owner);
+  const removed = await addOrgMember(app, owner, org.id, 'admin');
+  const suspended = await addOrgMember(app, owner, org.id, 'admin');
+  const now = () => new Date().toISOString();
+  const rename = `/organizations/${org.id}`;
+  const rejoin = () => store.bulkInsertRaw('org_members', [membership]);
+  const [membership] = await store.debugFind('org_members', { org_id: org.id, user_id: removed.id });
+  // Put back in the same place in the list, so that the state can be compared: the owner's own row is not involved.
+  await store.removeOrgMember(org.id, removed.id, 'admin', { now: now() });
+  await rejoin();
+  await (await refusedWhen(made, removed, () => store.removeOrgMember(org.id, removed.id, 'admin', { now: now() })))(
+    'updateOrgName', 'patch', rename, { name: 'Renamed', version: 1 }, [404, 'NOT_FOUND'], rejoin);
+  await (await refusedWhen(made, suspended, () => store.setUserStatus(suspended.id, 'active', 'suspended', now())))(
+    'updateOrgName', 'patch', rename, { name: 'Renamed', version: 1 }, [404, 'NOT_FOUND'], () => store.setUserStatus(suspended.id, 'suspended', 'active', now()));
+  await (await refusedWhen(made, admin, () => store.setPlatformRole(admin.id, null, now())))(
+    'setUserStatus', 'post', `/admin/users/${owner.id}/suspend`, { reason: 'Abuse report' }, STALE, () => store.setPlatformRole(admin.id, 'platform_admin', now()));
+  assert.equal((await store.getUserById(owner.id))!.status, 'active');
+});
+
+test('1D-7: of two owners demoting each other at the same moment, one succeeds', async () => {
+  const { app: plain, store, config } = await makeApp();
+  const app = createApp(overlapping(store), config).app;
+  const a = await signUp(app);
+  const org = await createOrg(a);
+  const b = await addOrgMember(app, a, org.id);
+  const third = await addOrgMember(plain, a, org.id); // so that the last-owner rule is not what refuses it
+  for (const u of [b, third]) await store.setOrgMemberRole(org.id, u.id, 'member', 'owner');
+  const statuses = (await Promise.all([[a, b], [b, a]].map(([by, target]) => patch(by, `/organizations/${org.id}/members/${target.id}`, { role: 'member' })))).map((r) => r.status);
+  assert.deepEqual(statuses.sort(), [200, 409]);
+  assert.deepEqual([await store.getOrgRole(org.id, a.id), await store.getOrgRole(org.id, b.id)].sort(), ['member', 'owner']);
+});
+
 test('1D-6: the server reports a port that is already in use and exits with an error', async () => {
   const taken = createServer();
   await new Promise<void>((r) => taken.listen(0, r));

@@ -50,11 +50,24 @@ export interface RequestLogFilter {
   statusMin?: number; statusMax?: number; errorCode?: string; from?: string; to?: string; limit: number;
 }
 
+/** Who asked for a change, and the roles that allowed it. */
+export interface Caller {
+  userId: string;
+  platformRole?: string;
+  org?: { id: string; role: string };
+  project?: { id: string; role: string };
+}
+
 /**
  * Records saved in the same transaction as a change, and only if the change was
  * made: a change can never be stored without its audit entry.
  */
 export interface Effects {
+  /**
+   * Checked first, in the same transaction: throws CallerChangedError, changing nothing, if the caller's
+   * account is no longer active or any of these roles was changed or removed since they were read.
+   */
+  by?: Caller;
   audit?: AuditRow[];
   notify?: NotificationRow[];
   session?: SessionRow;
@@ -68,14 +81,21 @@ export class DuplicateKeyError extends Error {}
 /** Thrown when a request's Idempotency-Key now belongs to another request. Nothing was changed. */
 export class ClaimLostError extends Error {}
 
+/** Thrown when `Effects.by` no longer holds (mapped to HTTP 404 if access was lost altogether, otherwise 409). */
+export class CallerChangedError extends Error {
+  lostAccess: boolean;
+  constructor(lostAccess: boolean) {
+    super('The caller no longer has the role the change was allowed for');
+    this.lostAccess = lostAccess;
+  }
+}
+
 /**
  * Result of changing or removing a membership. Nothing is written unless 'ok'.
  * - 'stale': the member no longer has the role the caller authorised against.
  * - 'last_owner': the change would leave the organization or project without an owner.
  */
 export type MembershipChange = 'ok' | 'stale' | 'last_owner';
-
-export type InvitationResult = 'ok' | 'duplicate' | 'inviter_left' | 'stale';
 
 export interface OrgRemoval {
   /** 'sole_project_owner': the member is the only owner of `projects`; nothing was changed. */
@@ -141,17 +161,14 @@ export interface Store {
    * is changed.
    */
   removeOrgMember(
-    orgId: string, userId: string, expectedRole: string, opts: { now: string; transferTo?: string },
+    orgId: string, userId: string, expectedRole: string, opts: { now: string; transferTo?: string; by?: Caller },
     fx?: (removal: OrgRemoval) => Effects,
   ): Promise<OrgRemoval>;
   isEmailOrgMember(orgId: string, email: string): Promise<boolean>;
 
   // invitations
-  /**
-   * Refused, changing nothing, unless the inviter is active and still has `inviterRole`, the role the caller
-   * authorised against ('inviter_left', 'stale'), and if the same invitation is already pending ('duplicate').
-   */
-  insertInvitation(i: InvitationRow, inviterRole: string, fx?: Effects): Promise<InvitationResult>;
+  /** Returns false, changing nothing, if the same invitation is already pending. */
+  insertInvitation(i: InvitationRow, fx?: Effects): Promise<boolean>;
   getInvitation(id: string): Promise<InvitationRow | null>;
   getInvitationByTokenHash(hash: string): Promise<InvitationRow | null>;
   listOrgInvitations(orgId: string): Promise<InvitationRow[]>;

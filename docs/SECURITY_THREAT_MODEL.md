@@ -86,8 +86,9 @@ Found by the Phase 1D review, reproduced, then fixed. Tests: `request-log.test.t
 | A database failure just after a change was saved gave its `Idempotency-Key` back, so a retry repeated the change | The answer is saved in the same transaction as the change, and no reads follow it |
 | Signing in with the old password during a password change or suspension left a session that survived it; two overlapping password changes could both use the old password | See row 3 |
 | An administrator demoted while a request was running could still send that invitation | The role is rechecked when the invitation is saved |
+| The same applied to every other change to an organization, project, member or account status, for anyone demoted, removed or suspended while the request was running | Each such change names the caller and the roles it was allowed for (`Effects.by`), which the store checks first, in the same transaction |
 | Invitations sent by a suspended person kept working | Suspension withdraws them; reinstating does not bring them back |
 | A server whose port was in use reported that it had started, and exited without an error | It logs the failure and exits with code 1 |
 | Clicking Create again after a lost answer could create a duplicate, because the web client made a new key each time | The key is kept until the creation succeeds |
 
-Still open, low: other changes to members and settings check the caller's role before the transaction, not in it, so one already running when the caller is demoted can still complete.
+No Phase 1D finding is still open. New routes that depend on a role must pass `by` from `requireOrg` or `requireProject` in their change, or they reopen this gap.

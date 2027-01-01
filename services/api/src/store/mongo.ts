@@ -9,9 +9,9 @@
 import { isDeepStrictEqual } from 'node:util';
 import { MongoClient, MongoServerError } from 'mongodb';
 import type { ClientSession, Collection, Db, Document, Filter, IndexDescription } from 'mongodb';
-import { ClaimLostError, DuplicateKeyError, KEYS, REQUEST_LOG_MAX_ROWS, TABLES, retentionCutoff } from './types.ts';
+import { CallerChangedError, ClaimLostError, DuplicateKeyError, KEYS, REQUEST_LOG_MAX_ROWS, TABLES, retentionCutoff } from './types.ts';
 import type {
-  AuditFilter, AuditRow, Effects, IdempotencyRow, InvitationResult, InvitationRow, MembershipChange, MemberView, NotificationRow, OrgRemoval, OrgRow, ProjectRow,
+  AuditFilter, AuditRow, Caller, Effects, IdempotencyRow, InvitationRow, MembershipChange, MemberView, NotificationRow, OrgRemoval, OrgRow, ProjectRow,
   RequestLogFilter, RequestLogRow, Row, SessionRow, Store, TableName, UserRow,
 } from './types.ts';
 
@@ -245,10 +245,22 @@ export class MongoStore implements Store {
   /** Runs `fn` in one transaction and, if `made` says it changed something, saves its effects with it. */
   private change<T>(fn: (session: ClientSession) => Promise<T>, fx?: Effects, made: (result: T) => boolean = () => true): Promise<T> {
     return this.withTx(async (session) => {
+      await this.checkCaller(session, fx?.by);
       const result = await fn(session);
       if (made(result)) await this.apply(session, fx);
       return result;
     });
+  }
+  /** Writes to what it checks, so a concurrent suspension, removal or role change conflicts instead of slipping past. */
+  private async checkCaller(session: ClientSession, by?: Caller) {
+    if (!by) return;
+    const hold = async (table: TableName, filter: Filter<Doc>) => (await this.c(table).updateOne(filter, { $inc: { _lock: 1 } }, { session })).matchedCount > 0;
+    if (!(await hold('users', { _id: by.userId, status: 'active' }))) throw new CallerChangedError(true);
+    if (by.platformRole && !(await hold('users', { _id: by.userId, platform_role: by.platformRole }))) throw new CallerChangedError(false);
+    if (by.org && !(await this.holdMembership(session, by.org.id, by.userId, by.org.role))) {
+      throw new CallerChangedError(!(await this.holdMembership(session, by.org.id, by.userId)));
+    }
+    if (by.project && !(await hold('project_members', { project_id: by.project.id, user_id: by.userId, role: by.project.role }))) throw new CallerChangedError(false);
   }
   private async apply(session: ClientSession, fx?: Effects) {
     if (fx?.session) await this.ins('sessions', { ...fx.session }, session);
@@ -417,9 +429,10 @@ export class MongoStore implements Store {
     return this.changeMembership({ parent: 'organizations', table: 'org_members', key: 'org_id' }, orgId, userId, expectedRole, role,
       (member, session) => this.c('org_members').updateOne(member, { $set: { role } }, { session }), fx);
   }
-  removeOrgMember(orgId: string, userId: string, expectedRole: string, opts: { now: string; transferTo?: string }, fx?: (removal: OrgRemoval) => Effects) {
+  removeOrgMember(orgId: string, userId: string, expectedRole: string, opts: { now: string; transferTo?: string; by?: Caller }, fx?: (removal: OrgRemoval) => Effects) {
     const refused = (result: OrgRemoval['result'], projects: OrgRemoval['projects'] = []): OrgRemoval => ({ result, projects, revokedInvitations: 0 });
     return this.withTx<OrgRemoval>(async (session) => {
+      await this.checkCaller(session, opts.by);
       // Overlapping owner removals and new invitations write to the organization too, so they conflict with this.
       await this.lock(session, 'organizations', orgId);
       const member = await this.c('org_members').findOne({ org_id: orgId, user_id: userId }, { session });
@@ -466,22 +479,16 @@ export class MongoStore implements Store {
   }
 
   // ---- invitations
-  insertInvitation(i: InvitationRow, inviterRole: string, fx?: Effects) {
+  insertInvitation(i: InvitationRow, fx?: Effects) {
     const email = i.email.toLowerCase();
-    return this.change<InvitationResult>(async (session) => {
+    return this.change(async (session) => {
       // Invitations of one organization are created one at a time, so the duplicate check holds.
       await this.lock(session, 'organizations', i.org_id);
-      // Written to as well, so that a concurrent suspension conflicts instead of missing this invitation.
-      const active = await this.c('users').updateOne({ _id: i.invited_by, status: 'active' }, { $inc: { _lock: 1 } }, { session });
-      if (!active.matchedCount) return 'inviter_left';
-      if (!(await this.holdMembership(session, i.org_id, i.invited_by, inviterRole))) {
-        return (await this.holdMembership(session, i.org_id, i.invited_by)) ? 'stale' : 'inviter_left';
-      }
       const pending = { org_id: i.org_id, email, project_id: i.project_id, status: 'pending', expires_at: { $gt: i.created_at } };
-      if ((await this.c('invitations').countDocuments(pending, { limit: 1, session })) > 0) return 'duplicate';
+      if ((await this.c('invitations').countDocuments(pending, { limit: 1, session })) > 0) return false;
       await this.ins('invitations', { ...i, email }, session);
-      return 'ok';
-    }, fx, (r) => r === 'ok');
+      return true;
+    }, fx, Boolean);
   }
   getInvitation(id: string) { return this.findOne<InvitationRow>('invitations', { _id: id }); }
   getInvitationByTokenHash(hash: string) { return this.findOne<InvitationRow>('invitations', { token_hash: hash }); }
