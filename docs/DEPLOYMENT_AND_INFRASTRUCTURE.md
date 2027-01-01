@@ -42,6 +42,9 @@ With SQLite there are no secrets: no API keys or third-party credentials are nee
 Use `/api/v1/health/live` to decide whether to restart the process: it does not depend on the database. `/api/v1/health/ready` answers 503 while the database cannot be reached; other requests then get 503 `UNAVAILABLE` with `Retry-After`.
 
 ## Database strategy
+
+**Update (2027-01-01):** the owner chose option C on 2026-12-23. Its code is implemented (see [MONGODB_MIGRATION.md](MONGODB_MIGRATION.md)). No production database, database user or host has been set up, so the service is still not deployed. The options and blockers below are the record of that day.
+
 The production database must not be the local development SQLite file, and must survive restarts and redeploys. Options:
 
 | Option | Code change | Persistence | Cost / account | Notes |

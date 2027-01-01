@@ -1,6 +1,6 @@
 # SQLite → MongoDB migration (owner decision: Option C, 2026-12-23)
 
-Status: data layer **IMPLEMENTED**. API suite passes on SQLite (80 passed, 4 MongoDB-only tests skipped), 2026-12-30. On MongoDB Atlas all 55 tests of commit `e84bd26` passed in one run on 2026-12-29. **The Phase 1C changes passed on MongoDB file by file** on 2026-12-30: all 11 test files, 3 of them after a rerun. That is not equivalent to one uninterrupted full run, which has not been done for Phase 1C (see "Phase 1C on MongoDB, file by file"). No real data has been migrated, and this is not a statement of deployment readiness (see "Verification").
+Status (2027-01-01): data layer **IMPLEMENTED**. With the pull request review fixes, the API suite passes on SQLite (108 passed, 4 MongoDB-only tests skipped) and in one run on a local MongoDB 7.0.24 (112 of 112). The full suite has not been run on Atlas with this code. No real data has been migrated, and this is not a statement of deployment readiness (see "Verification"). For step-by-step instructions, see [Databases](guides/databases.md).
 
 ## Design
 

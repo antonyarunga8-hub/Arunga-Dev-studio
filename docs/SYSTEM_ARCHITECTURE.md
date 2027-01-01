@@ -1,33 +1,37 @@
 # System Architecture
 
-Describes what exists as of 2026-12-23. Planned components are marked **(planned)**.
+Describes what exists as of 2027-01-01. Planned components are marked **(planned)**.
 
 ## Overview
 
 ```mermaid
 flowchart LR
   subgraph Clients
-    W[apps/web<br/>React 19 + Vite 8]
-    M[Mobile companion<br/>(planned, Expo)]
-    D[Desktop IDE<br/>(planned, Tauri 2)]
+    W["apps/web<br/>React 19 + Vite 8"]
+    M["Mobile companion<br/>(planned, Expo)"]
+    D["Desktop IDE<br/>(planned, Tauri 2)"]
   end
-  subgraph API[services/api — Express 5, TypeScript on Node 26]
-    MW[Middleware: request ID · helmet · request log · rate limit · JSON · origin guard · session]
-    R[Route registry<br/>validation · auth · CSRF · idempotency]
-    MOD[Modules: auth · users/notifications · organizations/invitations/audit · projects · admin/health]
-    AC[access.ts — RBAC + tenant checks]
+  subgraph API["services/api — Express 5, TypeScript on Node 26"]
+    MW["Middleware: request ID · helmet · request log · rate limit · JSON · origin guard · session"]
+    R["Route registry<br/>validation · auth · CSRF · idempotency"]
+    MOD["Modules: auth · users/notifications · organizations/invitations/audit · projects · admin/health"]
+    AC["access.ts — RBAC + tenant checks"]
+    ST["Store interface — store/types.ts"]
   end
-  P[(packages/permissions)]
-  DB[(SQLite via node:sqlite<br/>migrations)]
+  P["packages/permissions"]
+  DB[("SQLite via node:sqlite<br/>default, migrations")]
+  MDB[("MongoDB<br/>hosted use")]
   W -- "/api/v1 (cookie + CSRF)" --> MW --> R --> MOD --> AC
   M -. bearer .-> MW
   D -. bearer .-> MW
   AC --> P
   W --> P
-  MOD --> DB
-  EXEC[Execution workers (planned)]:::planned
-  AI[AI orchestrator (planned)]:::planned
-  GH[GitHub App (planned)]:::planned
+  MOD --> ST
+  ST --> DB
+  ST --> MDB
+  EXEC["Execution workers (planned)"]:::planned
+  AI["AI orchestrator (planned)"]:::planned
+  GH["GitHub App (planned)"]:::planned
   classDef planned stroke-dasharray: 4 4;
 ```
 
@@ -57,4 +61,4 @@ Modules share one process and database for now (ADR-0001, blueprint §4.2 "modul
 `services/api/src/config.ts`, from environment (`.env.example`). Payments are hard-disabled in code.
 
 ## Running locally
-See README.
+See [Getting started](guides/getting-started.md). The two databases are described in [MONGODB_MIGRATION.md](MONGODB_MIGRATION.md).
