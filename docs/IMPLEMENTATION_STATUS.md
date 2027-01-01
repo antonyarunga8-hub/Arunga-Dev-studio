@@ -1,6 +1,6 @@
 # Implementation Status
 
-As of 2026-12-30. Detailed per-requirement status: `REQUIREMENTS_TRACEABILITY.md`.
+As of 2027-01-01. Detailed per-requirement status: `REQUIREMENTS_TRACEABILITY.md`.
 
 | Phase | Status | Summary |
 |---|---|---|
@@ -16,7 +16,7 @@ As of 2026-12-30. Detailed per-requirement status: `REQUIREMENTS_TRACEABILITY.md
 | 9 Billing & connectors | NOT_STARTED | Payments remain disabled |
 | 10 Production hardening | NOT_STARTED | |
 
-Verification level: **local only**. The work since `origin/main` is on a local branch and has not been pushed. Nothing is CI-verified, staged or deployed.
+Verification level: **local only**. The work up to Phase 1D and the pull request review was merged into `main` on 2027-01-01 (pull request 1, `464570c`). The full suite has not been run on Atlas with this code. Nothing is CI-verified, staged or deployed.
 
 ## Documentation package (§34)
 Present: README, REQUIREMENTS_IMPLEMENTATION_MATRIX, PHASE_2_PLAN, DEPLOYMENT_AND_INFRASTRUCTURE, SYSTEM_ARCHITECTURE, DATABASE_SCHEMA, API_SPECIFICATION, TEST_STRATEGY, IMPLEMENTATION_AUDIT, REQUIREMENTS_TRACEABILITY, IMPLEMENTATION_STATUS, SECURITY_THREAT_MODEL, COST_AND_DEPENDENCY_REGISTER, SECURITY.md, CONTRIBUTING.md, `.env.example`, ADRs.
