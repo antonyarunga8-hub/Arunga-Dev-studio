@@ -34,7 +34,10 @@ async function mongoClient() {
     let stopServer = async () => {};
     if (!uri) {
       const { MongoMemoryReplSet } = await import('mongodb-memory-server');
-      const rs = await MongoMemoryReplSet.create({ replSet: { count: 1, storageEngine: 'wiredTiger' } });
+      const rs = await MongoMemoryReplSet.create({
+        replSet: { count: 1, storageEngine: 'wiredTiger', args: ['--wiredTigerCacheSizeGB', '0.25'] },
+        instanceOpts: [{ launchTimeout: 60_000 }], // the default 10 s is too short on a slow or busy computer
+      });
       uri = rs.getUri();
       stopServer = async () => { await rs.stop(); };
     }

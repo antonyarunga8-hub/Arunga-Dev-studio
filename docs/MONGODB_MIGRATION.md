@@ -80,7 +80,7 @@ Every collection is created with a `$jsonSchema` validator (`validationLevel: st
 | Driver 7.10.1 and request-log limits (after `7f7ba77`) | 88 passed, 0 failed, 0 skipped, in one uninterrupted 33-minute run on 2026-12-30 |
 | Idempotency and session fixes (after `3760b0e`) | 94 passed, 0 failed, 0 skipped, in one complete 37-minute run on 2026-12-31, during which the test computer slept for 7 seconds. A run the day before was cut off when the test computer slept (83 passed; the other 11 lost their connection) |
 | Invitation, suspension and startup fixes (`db9064f`) | All 98 tests passed on MongoDB, but not in one run. The full run on 2026-12-31 failed: 78 passed and 20 failed on an unstable connection (17 could not connect, 1 timed out, 1 failed right after it, and 1 was a request-log test that waited too briefly). After that test was fixed, all 20 passed on a stable connection, 2027-01-01. The app code was the same in both |
-| Role recheck in every change (after `08a0b3e`) | 38 related tests passed on MongoDB, 2027-01-01. The full suite has not been run since this fix |
+| Role recheck in every change (after `08a0b3e`) | 102 passed, 0 failed, 0 skipped, in one complete 6-minute run of commit `cadc5bf` on a local MongoDB 7.0.24 replica set with one member, 2027-01-01. On Atlas, 38 related tests passed; the full suite has not been run there since this fix |
 | Migration rules: dry run, refusal, resume (`test/migration-safety.test.ts`) | passed on MongoDB in the same run; also passes with an in-memory SQLite stand-in as the target |
 | Migration test (`test/migration.test.ts`, MongoDB-only) | passed on MongoDB in the same run, using generated test data |
 
@@ -130,6 +130,8 @@ First pass: 80 of 83 tests passed. After the rerun, each of the 83 has passed. T
 - **Interrupted rerun:** a first rerun started at 05:33:47. The computer went into standby at 05:34 and cut the network, so `tenancy.test.ts` was stopped without a usable result (ended 06:24:37) and the other two did not start.
 
 Not verified: migrating real data, behaviour under production load, and restoring from a backup.
+
+To run it without a network connection, leave `TEST_MONGODB_URI` unset and set `TEST_DB_DRIVER=mongodb`, `MONGOMS_RUNTIME_DOWNLOAD=false` and `MONGOMS_SYSTEM_BINARY` (the path of a `mongod` program, 7.0 or later). This does not test Atlas permissions or network delays.
 
 To run the MongoDB suite, put the settings below in `.env.test` in the repository root (never commit it) and run `npm run test:mongodb -w @arunga/api`. Set `TEST_DB_DRIVER=mongodb`, then either point `TEST_MONGODB_URI` at a server or leave it unset to let `mongodb-memory-server` download MongoDB (about 600 MB). The test database name must end in `_test`, and it is emptied before each test. For Atlas, the computer's current IP address must be on the access list. Each test is limited to 3 minutes.
 
